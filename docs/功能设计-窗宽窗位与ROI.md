@@ -1,9 +1,10 @@
-# 功能设计：窗宽窗位 + ROI 拉框
+# 功能设计：窗宽窗位 + ROI
 
-> 适用项目：`c_ww_viewer` v0.3（纯 C17、CPU 先行、SDL3 + Nuklear、TIFF/DICOM、标注叠加）  
+> 适用项目：`wwview` v0.3（纯 C17、CPU 先行、SDL3 + Nuklear、TIFF/DICOM、标注叠加）  
+> 版本：0.3（2026-12-11，2026-12-12 命名整理）  
 > 参考实现：`~/Codes/Works/voilut`（MIT，C++26 + Dawn/WebGPU + ImGui + GDCM）  
 > 说明：本文只借鉴 **交互行为、算法语义与边界处理**，所有代码按 C17 重新实现，不复制 C++ 源码。  
-> 相关文档：[解决方案设计与评估 v0.3](解决方案设计与评估-v3.md)
+> 相关文档：[解决方案设计 v0.3](解决方案设计.md)、[命名规范](命名规范.md)
 
 ---
 
@@ -115,7 +116,7 @@
 ## 3. 数据模型（C）
 
 ```c
-/* include/ww/ww_window.h */
+/* include/ww/window.h */
 
 typedef struct {
     double level;   /* 窗位（存储域） */
@@ -176,9 +177,9 @@ typedef struct {
     ww_rect roi;                      /* 原图坐标 */
 
     /* 手动调窗 */
-    bool     wl_dragging;
-    double   wl_start_x, wl_start_y;  /* 屏幕坐标 */
-    ww_window wl_base;
+    bool     window_dragging;
+    double   window_start_x, window_start_y;  /* 屏幕坐标 */
+    ww_window window_base;
 
     /* 复用缓冲区，避免热路径分配 */
     uint32_t roi_hist[65536];
@@ -271,19 +272,19 @@ typedef struct {
 
 ```c
 /* hist 由调用方提供并复用（256 KB），避免放在调用栈上 */
-ww_stats ww_compute_stats(const uint16_t *pixels, size_t count,
-                          ww_value_exclusion ex, uint32_t hist[65536])
+ww_stats ww_stats_compute(const uint16_t *pixels, size_t count,
+                          ww_value_exclusion exclusion, uint32_t hist[65536])
 {
     memset(hist, 0, 65536 * sizeof(uint32_t));
-    uint32_t mn = 65535, mx = 0;
+    uint32_t min_value = 65535, max_value = 0;
     size_t included = 0;
 
     for (size_t i = 0; i < count; ++i) {
         uint16_t v = pixels[i];
-        if (ex.enabled && v >= ex.low && v <= ex.high) continue;
+        if (exclusion.enabled && v >= exclusion.low && v <= exclusion.high) continue;
         hist[v]++;
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
+        if (v < min_value) min_value = v;
+        if (v > max_value) max_value = v;
         included++;
     }
     if (included == 0) return (ww_stats){0};
@@ -291,24 +292,24 @@ ww_stats ww_compute_stats(const uint16_t *pixels, size_t count,
     size_t rank = included / 100;       /* 1% */
     if (rank < 1) rank = 1;
 
-    uint32_t p1 = mn, p99 = mx;
-    uint64_t acc = 0;
+    uint32_t p1 = min_value, p99 = max_value;
+    uint64_t accumulated = 0;
     bool found = false;
     for (uint32_t v = 0; v < 65536; ++v) {
-        acc += hist[v];
-        if (!found && acc >= rank) { p1 = v; found = true; }
+        accumulated += hist[v];
+        if (!found && accumulated >= rank) { p1 = v; found = true; }
     }
-    acc = 0;
+    accumulated = 0;
     for (int v = 65535; v >= 0; --v) {
-        acc += hist[v];
-        if (acc >= rank) { p99 = (uint32_t)v; break; }
+        accumulated += hist[v];
+        if (accumulated >= rank) { p99 = (uint32_t)v; break; }
     }
     if (p99 <= p1) p99 = p1 + 1;
 
     return (ww_stats){
-        .min_value = mn, .max_value = mx,
+        .min_value = min_value, .max_value = max_value,
         .p1 = p1, .p99 = p99,
-        .value_range = (double)(mx - mn)
+        .value_range = (double)(max_value - min_value)
     };
 }
 ```
@@ -316,24 +317,24 @@ ww_stats ww_compute_stats(const uint16_t *pixels, size_t count,
 ### 4.2 自动窗
 
 ```c
-double ww_max_stored_value(uint32_t bits)
+double ww_image_max_value(uint32_t bits)
 {
     if (bits == 0 || bits > 16) bits = 16;
     return (double)((1u << bits) - 1u);
 }
 
-double ww_min_auto_width(uint32_t bits)
+double ww_window_min_auto_width(uint32_t bits)
 {
     /* 16 位沿用 100 的经验下限；8 位 → 1；12 位 → 约 6 */
-    return fmax(1.0, 100.0 * ww_max_stored_value(bits) / 65535.0);
+    return fmax(1.0, 100.0 * ww_image_max_value(bits) / 65535.0);
 }
 
-ww_window ww_auto_window(const ww_stats *s, uint32_t bits)
+ww_window ww_window_auto(const ww_stats *stats, uint32_t bits)
 {
-    double min_width = ww_min_auto_width(bits);
+    double min_width = ww_window_min_auto_width(bits);
     return (ww_window){
-        .level = (s->p1 + s->p99) * 0.5,
-        .width = fmax(s->p99 - s->p1, min_width)
+        .level = (stats->p1 + stats->p99) * 0.5,
+        .width = fmax(stats->p99 - stats->p1, min_width)
     };
 }
 ```
@@ -342,13 +343,13 @@ ww_window ww_auto_window(const ww_stats *s, uint32_t bits)
 
 ```c
 /* 返回 false 表示 ROI 无效（太小 / 全被排除 / 空） */
-bool ww_window_for_roi(const uint16_t *pixels,
-                       uint32_t width, uint32_t height,
-                       ww_rect roi,
-                       ww_value_exclusion ex,
-                       uint32_t bits,
-                       uint32_t hist[65536],
-                       ww_window *out)
+bool ww_roi_compute_window(const uint16_t *pixels,
+                           uint32_t width, uint32_t height,
+                           ww_rect roi,
+                           ww_value_exclusion exclusion,
+                           uint32_t bits,
+                           uint32_t hist[65536],
+                           ww_window *out)
 {
     int64_t x0 = (int64_t)floor(roi.x);
     int64_t y0 = (int64_t)floor(roi.y);
@@ -360,28 +361,32 @@ bool ww_window_for_roi(const uint16_t *pixels,
     if (x1 > (int64_t)width)  x1 = width;
     if (y1 > (int64_t)height) y1 = height;
 
-    int64_t rw = x1 - x0;
-    int64_t rh = y1 - y0;
-    if (rw < 4 || rh < 4) return false;      /* 参考实现：小于 4×4 视为无效 */
+    int64_t roi_width = x1 - x0;
+    int64_t roi_height = y1 - y0;
+    if (roi_width < 4 || roi_height < 4) {
+        return false;                        /* 参考实现：小于 4×4 视为无效 */
+    }
 
     /* 步进采样，把样本量压到 50 万以内 */
-    const int64_t kTarget = 500000;
+    const int64_t kTargetSamples = 500000;
     int64_t stride = 1;
-    while (((rw + stride - 1) / stride) *
-           ((rh + stride - 1) / stride) > kTarget) {
+    while (((roi_width + stride - 1) / stride) *
+           ((roi_height + stride - 1) / stride) > kTargetSamples) {
         ++stride;
     }
 
     memset(hist, 0, 65536 * sizeof(uint32_t));
     int64_t included = 0;
-    int64_t step_w = (rw + stride - 1) / stride;
-    int64_t step_h = (rh + stride - 1) / stride;
+    int64_t step_width = (roi_width + stride - 1) / stride;
+    int64_t step_height = (roi_height + stride - 1) / stride;
 
-    for (int64_t y = 0; y < step_h; ++y) {
+    for (int64_t y = 0; y < step_height; ++y) {
         const uint16_t *row = pixels + (y0 + y * stride) * width + x0;
-        for (int64_t x = 0; x < step_w; ++x) {
+        for (int64_t x = 0; x < step_width; ++x) {
             uint16_t v = row[x * stride];
-            if (ex.enabled && v >= ex.low && v <= ex.high) continue;
+            if (exclusion.enabled && v >= exclusion.low && v <= exclusion.high) {
+                continue;
+            }
             hist[v]++;
             included++;
         }
@@ -393,21 +398,21 @@ bool ww_window_for_roi(const uint16_t *pixels,
 
     uint32_t p1 = 0, p99 = 65535;
     bool found = false;
-    int64_t acc = 0;
+    int64_t accumulated = 0;
     for (uint32_t v = 0; v < 65536; ++v) {
-        acc += hist[v];
-        if (!found && acc >= rank) { p1 = v; found = true; }
+        accumulated += hist[v];
+        if (!found && accumulated >= rank) { p1 = v; found = true; }
     }
-    acc = 0;
+    accumulated = 0;
     for (int v = 65535; v >= 0; --v) {
-        acc += hist[v];
-        if (acc >= rank) { p99 = (uint32_t)v; break; }
+        accumulated += hist[v];
+        if (accumulated >= rank) { p99 = (uint32_t)v; break; }
     }
     if (p99 <= p1) p99 = p1 + 1;
 
     *out = (ww_window){
         .level = (p1 + p99) * 0.5,
-        .width = fmax((double)(p99 - p1), ww_min_auto_width(bits))
+        .width = fmax((double)(p99 - p1), ww_window_min_auto_width(bits))
     };
     return true;
 }
@@ -424,24 +429,24 @@ bool ww_window_for_roi(const uint16_t *pixels,
 ### 4.4 手动拖动调窗
 
 ```c
-ww_window ww_drag_window(ww_window base, double dx, double dy,
+ww_window ww_window_drag(ww_window base, double dx, double dy,
                          double min_width, double max_width)
 {
     /* 水平：指数缩放，向右增大窗宽、降低对比度 */
-    double w = base.width * exp(dx / 600.0);
-    if (w < min_width) w = min_width;
-    if (w > max_width) w = max_width;
+    double width = base.width * exp(dx / 600.0);
+    if (width < min_width) width = min_width;
+    if (width > max_width) width = max_width;
 
     /* 垂直：按当前窗宽比例平移，窄窗步进更小；向上拖动变亮 */
-    double l = base.level - dy * w / 400.0;
+    double level = base.level - dy * width / 400.0;
 
-    return (ww_window){ .level = l, .width = w };
+    return (ww_window){ .level = level, .width = width };
 }
 ```
 
-- 每次拖动都从 `wl_base`（按下时的窗）按总位移计算，**不累积**，避免松手再按时跳变。
-- 整型图像 `max_width = ww_max_stored_value(bits)`（8 位 255、12 位 4095、16 位 65535）；浮点按值域比例。
-- 窗位限制到 `[min_value - 0.05*range, max_value + 0.05*range]`；窗宽限制到 `[1, max_stored_value]`（浮点按值域比例）。
+- 每次拖动都从 `window_base`（按下时的窗）按总位移计算，**不累积**，避免松手再按时跳变。
+- 整型图像 `max_width = ww_image_max_value(bits)`（8 位 255、12 位 4095、16 位 65535）；浮点按值域比例。
+- 窗位限制到 `[min_value - 0.05*range, max_value + 0.05*range]`；窗宽限制到 `[1, ww_image_max_value(bits)]`（浮点按值域比例）。
 - 拖动后 `roi_windowed = false`，但保留 ROI 框。
 
 ### 4.5 预设窗（按值域比例）
@@ -458,12 +463,12 @@ static const ww_preset k_presets[] = {
     { "高值窗", 0.75, 0.3 },
 };
 
-ww_window ww_preset_window(const ww_stats *s, const ww_preset *p)
+ww_window ww_window_from_preset(const ww_stats *stats, const ww_preset *preset)
 {
-    double range = fmax(s->value_range, 1.0);
+    double range = fmax(stats->value_range, 1.0);
     return (ww_window){
-        .level = s->min_value + range * p->center_ratio,
-        .width = fmax(range * p->width_ratio, 1.0)
+        .level = stats->min_value + range * preset->center_ratio,
+        .width = fmax(range * preset->width_ratio, 1.0)
     };
 }
 ```
@@ -473,32 +478,33 @@ ww_window ww_preset_window(const ww_stats *s, const ww_preset *p)
 ### 4.6 显示公式（CPU 与 GPU 必须一致）
 
 ```c
-double ww_display_ratio(double value, ww_window win, bool invert, ww_voi_mode mode)
+double ww_voi_ratio(double value, ww_window window, bool invert,
+                    ww_voi_mode mode)
 {
     double ratio = 0.0;
 
     if (mode == WW_VOI_SIGMOID) {
-        double w = fmax(win.width, 1e-6);
-        double e = -4.0 * (value - win.level) / w;
-        if (e < -60.0) e = -60.0;
-        if (e >  60.0) e =  60.0;
-        ratio = 1.0 / (1.0 + exp(e));
+        double width = fmax(window.width, 1e-6);
+        double exponent = -4.0 * (value - window.level) / width;
+        if (exponent < -60.0) exponent = -60.0;
+        if (exponent >  60.0) exponent =  60.0;
+        ratio = 1.0 / (1.0 + exp(exponent));
     } else if (mode == WW_VOI_DICOM) {
-        double w = fmax(win.width, 1e-6);
-        if (w <= 1.0) {
-            ratio = (value > win.level - 0.5) ? 1.0 : 0.0;  /* W=1 阈值 */
+        double width = fmax(window.width, 1e-6);
+        if (width <= 1.0) {
+            ratio = (value > window.level - 0.5) ? 1.0 : 0.0;  /* W=1 阈值 */
         } else {
-            double center = win.level - 0.5;
-            double lower = center - (w - 1.0) * 0.5;
-            double upper = center + (w - 1.0) * 0.5;
+            double center = window.level - 0.5;
+            double lower = center - (width - 1.0) * 0.5;
+            double upper = center + (width - 1.0) * 0.5;
             if (value <= lower)      ratio = 0.0;
             else if (value > upper)  ratio = 1.0;
-            else ratio = (value - center) / (w - 1.0) + 0.5;
+            else ratio = (value - center) / (width - 1.0) + 0.5;
         }
     } else {
-        double w = fmax(win.width, 1e-6);
-        double lower = win.level - w * 0.5;
-        ratio = (value - lower) / w;
+        double width = fmax(window.width, 1e-6);
+        double lower = window.level - width * 0.5;
+        ratio = (value - lower) / width;
     }
 
     if (ratio < 0.0) ratio = 0.0;
@@ -513,47 +519,47 @@ double ww_display_ratio(double value, ww_window win, bool invert, ww_voi_mode mo
 ### 4.7 存储域 ↔ 模态值
 
 ```c
-double ww_to_modality(const ww_value_scale *s, double storage)
+double ww_scale_to_modality(const ww_value_scale *scale, double storage)
 {
-    if (s->is_float) return storage;
-    return (storage - s->storage_offset) * s->slope + s->intercept;
+    if (scale->is_float) return storage;
+    return (storage - scale->storage_offset) * scale->slope + scale->intercept;
 }
 
-double ww_to_storage(const ww_value_scale *s, double modality)
+double ww_scale_to_storage(const ww_value_scale *scale, double modality)
 {
-    if (s->is_float) return modality;
-    double slope = (s->slope != 0.0) ? s->slope : 1.0;
-    return (modality - s->intercept) / slope + s->storage_offset;
+    if (scale->is_float) return modality;
+    double slope = (scale->slope != 0.0) ? scale->slope : 1.0;
+    return (modality - scale->intercept) / slope + scale->storage_offset;
 }
 
-double ww_width_to_modality(const ww_value_scale *s, double w)
+double ww_scale_width_to_modality(const ww_value_scale *scale, double width)
 {
-    return s->is_float ? w : w * fabs(s->slope);
+    return scale->is_float ? width : width * fabs(scale->slope);
 }
 
-double ww_width_to_storage(const ww_value_scale *s, double w)
+double ww_scale_width_to_storage(const ww_value_scale *scale, double width)
 {
-    if (s->is_float) return w;
-    double slope = fmax(fabs(s->slope), 1e-12);
-    return w / slope;
+    if (scale->is_float) return width;
+    double slope = fmax(fabs(scale->slope), 1e-12);
+    return width / slope;
 }
 
-bool ww_flips_display(const ww_value_scale *s)
+bool ww_scale_flips_display(const ww_value_scale *scale)
 {
-    return !s->is_float && s->slope < 0.0;
+    return !scale->is_float && scale->slope < 0.0;
 }
 ```
 
 - 有符号像素内部加 32768 偏移；存储值 = 原始有符号 + 32768。
-- 最终反色 = `user_invert XOR monochrome1 XOR flips_display`；避免 MONOCHROME1 与负 slope 重复反色。
+- 最终反色 = `user_invert XOR monochrome1 XOR ww_scale_flips_display()`；避免 MONOCHROME1 与负 slope 重复反色。
 - 窗位/窗宽 UI 显示模态值；内部计算用存储域。
 - 公式中的 `bits` 是**有效位深**（TIFF `BitsPerSample` / DICOM `BitsStored`），不是 `BitsAllocated`；例如 12 位存储在 16 位里，窗宽上限仍按 4095 计算。
 
 ### 4.8 键盘微调
 
 ```c
-double fine = ctrl ? 0.2 : 1.0;
-double level_step = fmax(win.width * 0.02 * fine, is_float ? 0.0 : 1.0);
+double fine = control_pressed ? 0.2 : 1.0;
+double level_step = fmax(window.width * 0.02 * fine, scale.is_float ? 0.0 : 1.0);
 /* ← / →：level ∓= level_step */
 /* ↑ / ↓：width *= pow(1.05, ±1.0 / fine) */
 ```
@@ -568,7 +574,7 @@ double level_step = fmax(win.width * 0.02 * fine, is_float ? 0.0 : 1.0);
 ### 4.10 探针
 
 - 屏幕坐标 → 原图坐标（含方向变换），`floor` 取像素。
-- 显示：原始存储值；若 `scale` 非平凡，附模态值与单位；`ww_display_ratio` → 0..255。
+- 显示：原始存储值；若 `scale` 非平凡，附模态值与单位；`ww_voi_ratio` → 0..255。
 - 大图预览/细节：优先读 1:1 细节层；否则读预览像素并标注“预览值”。
 
 ---
@@ -591,27 +597,32 @@ typedef struct {
     double scale;       /* 缩放 */
     double x, y;        /* 图像左上角在视口中的位置（显示坐标） */
     int    rotation;    /* 0..3，顺时针 90° */
-    bool   flip_h, flip_v;
+    bool   flip_horizontal, flip_vertical;
 } ww_view;
 
-void   ww_view_fit(ww_view *v, double img_w, double img_h,
-                   double view_w, double view_h);
-void   ww_view_zoom_at(ww_view *v, double sx, double sy, double factor);
-void   ww_view_pan(ww_view *v, double dx, double dy);
-void   ww_screen_to_image(const ww_view *v, uint32_t img_w, uint32_t img_h,
-                          double sx, double sy, double *ix, double *iy);
-void   ww_image_to_screen(const ww_view *v, uint32_t img_w, uint32_t img_h,
-                          double ix, double iy, double *sx, double *sy);
+void   ww_view_fit(ww_view *view, double image_width, double image_height,
+                   double viewport_width, double viewport_height);
+void   ww_view_zoom_at(ww_view *view, double screen_x, double screen_y,
+                       double factor);
+void   ww_view_pan(ww_view *view, double dx, double dy);
+void   ww_view_screen_to_image(const ww_view *view,
+                               uint32_t image_width, uint32_t image_height,
+                               double screen_x, double screen_y,
+                               double *image_x, double *image_y);
+void   ww_view_image_to_screen(const ww_view *view,
+                               uint32_t image_width, uint32_t image_height,
+                               double image_x, double image_y,
+                               double *screen_x, double *screen_y);
 ```
 
-- `fit`：`scale = min(view_w/display_w, view_h/display_h)`，居中。
-- `zoom_at`：`scale` 限制 `[0.02, 32]`；`x = sx - (sx - x) * (new/old)`。
+- `fit`：`scale = min(viewport_width/display_width, viewport_height/display_height)`，居中。
+- `zoom_at`：`scale` 限制 `[0.02, 32]`；`x = screen_x - (screen_x - x) * (new/old)`。
 - `pan`：`x += dx; y += dy`。
 - 方向变换（与渲染/着色器一致）：
   - 显示 UV → 原图 UV：旋转 0/90/180/270，再水平/垂直翻转。
   - 原图 UV → 显示 UV：逆变换。
-- **ROI 存原图坐标**，每帧用 `ww_image_to_screen` 投影四个角；旋转 90° 时宽高互换，矩形仍正确。
-- 交互起点/终点用 `ww_screen_to_image`；越界裁剪到图像范围。
+- **ROI 存原图坐标**，每帧用 `ww_view_image_to_screen` 投影四个角；旋转 90° 时宽高互换，矩形仍正确。
+- 交互起点/终点用 `ww_view_screen_to_image`；越界裁剪到图像范围。
 
 ### 5.3 HiDPI
 
@@ -650,7 +661,7 @@ void   ww_image_to_screen(const ww_view *v, uint32_t img_w, uint32_t img_h,
 - 图像：`R16_UNORM` 纹理 + 片元着色器；uniform：`level,width,invert,mode,transform`。
 - 调窗只更新 uniform；ROI 统计仍在 CPU（≤500k 样本，毫秒级）。
 - ROI 框/标注：2D 几何管线（顶点色）或叠加纹理；文字用字体图集。
-- 着色器公式必须与 `ww_display_ratio` 逐像素一致；测试用 PGM 对比。
+- 着色器公式必须与 `ww_voi_ratio` 逐像素一致；测试用 PGM 对比。
 - 大图：mipmap + 瓦片 + LRU；ROI 统计在预览上近似，松开时可按区域读取精确重算（P1）。
 
 ### 6.3 与标注叠加的层级
@@ -660,7 +671,7 @@ void   ww_image_to_screen(const ww_view *v, uint32_t img_w, uint32_t img_h,
 ```
 
 - ROI 框始终在最上层（交互反馈优先）。
-- 标注坐标也经同一个 `ww_image_to_screen` 投影，旋转/翻转/缩放后跟随图像。
+- 标注坐标也经同一个 `ww_view_image_to_screen` 投影，旋转/翻转/缩放后跟随图像。
 - `O` 控制标注；`T` 控制标注文字；ROI 框不受 `O/T` 影响。
 - ROI 记录与标注数据完全分离，不修改 JSON。
 
@@ -671,7 +682,7 @@ void   ww_image_to_screen(const ww_view *v, uint32_t img_w, uint32_t img_h,
 ```text
 IDLE
  ├─ 左键按下（无 Shift）→ ROI_DRAG
- ├─ Shift+左键按下      → WL_DRAG
+ ├─ Shift+左键按下      → WINDOW_DRAG
  └─ 右键按下            → PAN_DRAG
 
 ROI_DRAG
@@ -680,10 +691,10 @@ ROI_DRAG
  ├─ 左键松开 → 有效：ROI_DONE；无效：清除 ROI + 提示
  └─ Esc → 取消 ROI
 
-WL_DRAG
- ├─ 鼠标移动 → drag_window(base, 总位移) + 设窗
+WINDOW_DRAG
+ ├─ 鼠标移动 → ww_window_drag(window_base, 总位移) + 设窗
  ├─ 左键松开 → IDLE
- └─ Esc → 取消，恢复 base
+ └─ Esc → 取消，恢复 window_base
 
 PAN_DRAG
  ├─ 鼠标移动 → pan
@@ -735,7 +746,7 @@ PAN_DRAG
 | 填充值 | 统计/直方图/ROI 都排除 |
 | 多帧 | 当前帧像素；`stored_frame` 偏移 |
 
-> 上述核心算法已用 `poc/window_model_check.c`（纯 C、无 SDL/DICOM 依赖）按参考测试逐项校验，全部通过。
+> 上述核心算法已用 `poc/window_poc.c`（纯 C、无 SDL/DICOM 依赖）按参考测试逐项校验，全部通过。
 
 ### 9.2 交互/坐标测试
 
@@ -769,7 +780,7 @@ PAN_DRAG
 - 7.5M 像素全图 ROI：步进采样后 <2 ms。
 - 连续拖框 10 秒：帧率 ≥30 fps，无内存增长。
 - ROI 随机矩形模糊测试：不崩溃、不越界。
-- 与参考实现数值对齐：同一 fixture、同一窗值，`display_ratio` 与 ROI p1/p99 误差 ≤1。
+- 与参考实现数值对齐：同一 fixture、同一窗值，`voi_ratio` 与 ROI p1/p99 误差 ≤1。
 
 ---
 
@@ -779,10 +790,10 @@ PAN_DRAG
 
 ```text
 include/ww/
-  ww_window.h          # ww_window/ww_stats/ww_histogram/ww_value_scale/预设/公式
-  ww_roi.h             # ww_rect/ROI 记录/状态机辅助
+  window.h             # ww_window/ww_stats/ww_histogram/ww_value_scale/预设/公式
+  roi.h                # ww_rect/ROI 记录/状态机辅助
 src/core/
-  window.c             # 统计、自动窗、ROI 窗、拖动、预设、display_ratio
+  window.c             # 统计、自动窗、ROI 窗、拖动、预设、voi_ratio
   roi.c                # 矩形规范化/裁剪/记录
   view.c               # 扩展方向变换
 src/io/
@@ -802,11 +813,12 @@ tests/
 
 ```c
 typedef struct ww_renderer {
-    void (*set_window)(void *ctx, ww_window w);
-    void (*set_invert)(void *ctx, bool invert);
-    void (*set_transform)(void *ctx, const ww_view *v);
-    void (*draw_image)(void *ctx, const ww_image *img, const uint8_t lut[65536]);
-    void (*draw_roi)(void *ctx, ww_rect screen_rect, bool active);
+    void (*set_window)(void *context, ww_window window);
+    void (*set_invert)(void *context, bool invert);
+    void (*set_transform)(void *context, const ww_view *view);
+    void (*draw_image)(void *context, const ww_image *image,
+                       const uint8_t lut[65536]);
+    void (*draw_roi)(void *context, ww_rect screen_rect, bool active);
     /* ... */
 } ww_renderer;
 ```
@@ -820,14 +832,14 @@ typedef struct ww_renderer {
 在 v0.3 的 `ww_app_state` 中增加：
 
 ```c
-ww_window_setting window;      /* 当前窗 */
+ww_window window;              /* 当前窗 */
 ww_stats stats;                /* 整图统计 */
 ww_histogram histogram;        /* 256 桶 */
 ww_view view;                  /* scale/x/y/rotation/flip */
-ww_interaction interact;       /* ROI/拖动状态 */
+ww_interaction interaction;    /* ROI/拖动状态 */
 ww_roi_record records[64];     /* 操作记录 */
 size_t record_count;
-bool invert, linear, roi_from_stats;
+bool invert, linear_filter;
 ww_voi_mode voi_mode;
 
 /* 点击记录复现（跨图像时异步） */
@@ -864,8 +876,8 @@ bool reapply_roi_on_switch;    /* 可选：切图自动按 ROI 重算，默认 f
 
 | `voilut` 位置 | 行为 | 本项目 C 模块 |
 |---|---|---|
-| `imaging/include/image_model.h` | `WindowSetting/Rect/ValueScale/ValueExclusion` | `include/ww/ww_window.h`、`ww_roi.h` |
-| `imaging/src/image_model.cxx` | 统计、自动窗、ROI 窗、拖动、预设、display_ratio | `src/core/window.c` |
+| `imaging/include/image_model.h` | `WindowSetting/Rect/ValueScale/ValueExclusion` | `include/ww/window.h`、`include/ww/roi.h` |
+| `imaging/src/image_model.cxx` | 统计、自动窗、ROI 窗、拖动、预设、voi_ratio | `src/core/window.c` |
 | `tests/window_model_test.cxx` | 11 组数值/边界测试 | `tests/test_window.c` |
 | `apps/app_ops.cxx` | `reset_window`、`apply_preset`、`nudge_window`、`update_roi_drag`、`apply_roi_window`、`record_current_roi` | `src/core/window.c`、`src/core/roi.c`、`src/ui/app.c` |
 | `apps/input.cxx` | 左键 ROI、Shift+左键调窗、右键平移、滚轮 | `src/ui/input.c` |
@@ -923,6 +935,6 @@ bool reapply_roi_on_switch;    /* 可选：切图自动按 ROI 重算，默认 f
 - `~/Codes/Works/voilut/imaging/src/orientation.cxx`
 - `~/Codes/Works/voilut/shaders/image.wgsl`
 
-本项目验证程序：`poc/window_model_check.c`（编译：`cc -O2 -o window_model_check poc/window_model_check.c -lm`）。
+本项目验证程序：`poc/window_poc.c`（编译：`cc -O2 -o window_poc poc/window_poc.c -lm`）。
 
 > `voilut` 为 MIT 许可。本项目只参考行为与算法，C 实现为独立编写；若直接复用少量代码，将在 NOTICE 中保留版权与许可声明。

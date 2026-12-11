@@ -1,13 +1,25 @@
-# c_ww_viewer
+# wwview
 
-16 位 TIFF/DICOM 医学图像窗宽窗位（WW/WL）查看器。
+纯 C17 的 16 位 TIFF/DICOM 医学图像窗宽窗位（WW/WL）查看器。仓库、产品与可执行文件名统一为 `wwview`。
 
-当前状态：**方案评估与设计 v0.3 完成，待确认压缩 DICOM/标注交互范围后开始实现。**
+当前状态：**解决方案设计 v0.3 完成，待确认压缩 DICOM/标注交互范围后开始实现。**
+
+## 命名约定
+
+| 名称 | 取值 |
+|---|---|
+| 仓库 / 产品 / 可执行文件 | `wwview` |
+| 核心库 | `wwcore` |
+| 公共符号前缀 | `ww_`（枚举值 `WW_`） |
+| 公共头文件 | `include/ww/<module>.h` |
+
+完整规则见 **[命名规范](docs/命名规范.md)**。
 
 ## 文档
 
-- **[解决方案设计与评估 v0.3](docs/解决方案设计与评估-v3.md)**（纯 C、自研 DICOM 解析、CPU 先行、标注叠加、轻量高性能）
-- **[功能设计：窗宽窗位 + ROI 拉框](docs/功能设计-窗宽窗位与ROI拉框.md)**（参考 `~/Codes/Works/voilut` 的真实交互与算法）
+- **[解决方案设计 v0.3](docs/解决方案设计.md)**（纯 C、自研 DICOM 解析、CPU 先行、标注叠加、轻量高性能）
+- **[功能设计：窗宽窗位 + ROI](docs/功能设计-窗宽窗位与ROI.md)**（参考 `~/Codes/Works/voilut` 的真实交互与算法）
+- **[命名规范](docs/命名规范.md)**（项目/文件/模块/标识符/术语/版本命名）
 
 ## 推荐技术栈（v0.3）
 
@@ -45,12 +57,12 @@
 
 ## 可行性验证
 
-- `poc/dicom_read.c`：纯 C、无依赖的 DICOM Part 10 解析 PoC。已解析实际 55 个 Implicit LE 文件；`dcmconv +te/+tb` 生成的 Explicit LE/BE 统计一致；`dcmcrle` 生成的 RLE 文件可正确识别为封装。
-- `poc/tiff_stats.c`：已验证大端与小端 16 位 TIFF 的 libtiff 读取与像素统计。
-- `poc/window_model_check.c`：纯 C 验证自动窗、ROI 窗、拖动调窗、预设窗、简化/DICOM/SIGMOID 公式、位深上限，全部通过。
+- `poc/dicom_reader_poc.c`：纯 C、无依赖的 DICOM Part 10 解析 PoC。已解析实际 55 个 Implicit LE 文件；`dcmconv +te/+tb` 生成的 Explicit LE/BE 统计一致；`dcmcrle` 生成的 RLE 文件可正确识别为封装。
+- `poc/tiff_loader_poc.c`：已验证大端与小端 16 位 TIFF 的 libtiff 读取与像素统计。
+- `poc/window_poc.c`：纯 C 验证自动窗、ROI 窗、拖动调窗、预设窗、简化/DICOM/SIGMOID 公式、位深上限，全部通过。
 - `bench/bench_lut.c`：16 位→8 位 LUT 映射性能基准。
 
-> 仓库内所有源码/PoC/测试均为 C。
+> 仓库内所有源码/PoC/测试均为 C。PoC 文件名与正式模块同名，`_poc` 后缀表示独立验证程序。
 
 ## 性能基准
 
@@ -66,4 +78,4 @@ cc -O3 -o bench_lut bench/bench_lut.c
 
 1. 确认压缩 DICOM 范围：MVP 是否只需未压缩 + RLE？JPEG/J2K 是否必须？
 2. 确认标注交互深度：只读叠加，还是需要选择/编辑/隐藏单个标注？
-3. 启动 M0：以 `poc/dicom_read.c` 为基础落地正式解析器，接 libtiff + SDL3 最小窗口，在 `~/data/SRb1` 与 `~/data/1-views-2` 上跑通；随后接入 `poc/window_model_check.c` 的窗值/ROI 模型。
+3. 启动 M0：以 `poc/dicom_reader_poc.c` 为基础落地正式解析器，接 libtiff + SDL3 最小窗口，在 `~/data/SRb1` 与 `~/data/1-views-2` 上跑通；随后接入 `poc/window_poc.c` 的窗值/ROI 模型。
