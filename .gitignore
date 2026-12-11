@@ -1,0 +1,43 @@
+# 构建产物
+build/
+build-*/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.app
+dist/
+
+# 本地图像数据（避免误提交患者/工业影像）
+data/
+*.dcm
+*.dicom
+*.tif
+*.tiff
+
+# 测试夹具例外
+!tests/fixtures/
+!tests/fixtures/**
+!tests/fixtures/**/*.dcm
+!tests/fixtures/**/*.tif
+!tests/fixtures/**/*.tiff
+
+# macOS
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
+
+# 本地密钥/环境
+.env
+.env.*
+*.pem
+*.key
