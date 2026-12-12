@@ -1,0 +1,71 @@
+cmake_minimum_required(VERSION 3.24)
+project(wwview C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+if(APPLE)
+    list(APPEND CMAKE_PREFIX_PATH
+        /opt/homebrew/opt/sdl3
+        /opt/homebrew/opt/libtiff
+        /opt/homebrew
+        /usr/local
+    )
+endif()
+
+find_package(SDL3 CONFIG REQUIRED)
+find_package(TIFF REQUIRED)
+
+add_library(wwcore STATIC
+    src/core/annotations.c
+    src/core/error.c
+    src/core/image.c
+    src/core/lut.c
+    src/core/roi.c
+    src/core/view.c
+    src/core/window.c
+    src/io/dicom_reader.c
+    src/io/labelme.c
+    src/io/roi_json.c
+    src/io/series.c
+    src/io/tiff_loader.c
+    src/render/cpu_renderer.c
+    third_party/cjson/cJSON.c
+)
+target_include_directories(wwcore PUBLIC include PRIVATE third_party/cjson)
+target_compile_definitions(wwcore PRIVATE CJSON_NESTING_LIMIT=64)
+target_link_libraries(wwcore PUBLIC SDL3::SDL3 TIFF::TIFF)
+if(UNIX)
+    target_link_libraries(wwcore PUBLIC m)
+endif()
+
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(wwcore PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(wwview
+    src/main.c
+    src/ui/app.c
+    src/ui/font.c
+    src/ui/input.c
+    src/ui/nuklear_ui.c
+    src/ui/overlay.c
+)
+target_include_directories(wwview PRIVATE third_party/stb third_party/nuklear)
+target_link_libraries(wwview PRIVATE wwcore)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(wwview PRIVATE -Wall -Wextra -Wpedantic)
+    set_source_files_properties(src/ui/nuklear_ui.c PROPERTIES
+        COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-null-pointer-subtraction")
+endif()
+
+enable_testing()
+foreach(test_name annotations image labelme window lut roi roi_io view)
+    add_executable(test_${test_name} tests/test_${test_name}.c)
+    target_link_libraries(test_${test_name} PRIVATE wwcore)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME ${test_name} COMMAND test_${test_name})
+endforeach()

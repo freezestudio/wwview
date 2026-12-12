@@ -11,6 +11,12 @@
  *   - 跳过 defined/undefined-length 序列（含嵌套）
  *   - 检测 Deflated / 封装（RLE/JPEG）传输语法，但 PoC 不解码
  *
+ * PoC 边界（正式实现需补齐）：
+ *   - 只做原始 16 位统计，未做 BitsStored 掩码 / 符号扩展
+ *   - 未读取 PixelPaddingRangeLimit、VOILUTFunction、多值窗、功能组
+ *   - 使用 atof/atol，正式实现必须使用与 locale 无关的 DS/IS 解析
+ *   - 正式压缩范围仅未压缩 + RLE；Deflated/JPEG/J2K/JPEG-LS 返回不支持
+ *
  * 构建：
  *   cc -O2 -Wall -Wextra -o dicom_reader_poc poc/dicom_reader_poc.c
  * 运行：

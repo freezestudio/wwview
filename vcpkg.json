@@ -1,0 +1,10 @@
+{
+  "name": "wwview",
+  "version-string": "0.1.0",
+  "description": "16-bit TIFF/DICOM window width / window level viewer",
+  "dependencies": [
+    "sdl3",
+    "tiff",
+    "cjson"
+  ]
+}

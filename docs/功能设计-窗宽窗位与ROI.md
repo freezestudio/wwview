@@ -1,10 +1,10 @@
 # 功能设计：窗宽窗位 + ROI
 
-> 适用项目：`wwview` v0.3（纯 C17、CPU 先行、SDL3 + Nuklear、TIFF/DICOM、标注叠加）  
-> 版本：0.3（2026-12-11，2026-12-12 命名整理）  
+> 适用项目：`wwview` v0.4（纯 C17、CPU 先行、SDL3 + Nuklear、TIFF/DICOM、标注叠加/编辑）  
+> 版本：0.4（2026-12-12：确认 DICOM 范围，加入标注编辑模式与 ROI 互斥）  
 > 参考实现：`~/Codes/Works/voilut`（MIT，C++26 + Dawn/WebGPU + ImGui + GDCM）  
 > 说明：本文只借鉴 **交互行为、算法语义与边界处理**，所有代码按 C17 重新实现，不复制 C++ 源码。  
-> 相关文档：[解决方案设计 v0.3](解决方案设计.md)、[命名规范](命名规范.md)
+> 相关文档：[解决方案设计 v0.4](解决方案设计.md)、[功能设计：标注交互](功能设计-标注交互.md)、[命名规范](命名规范.md)
 
 ---
 
@@ -16,10 +16,10 @@
 2. **ROI 拉框定窗**：左键在图像上拖出一个矩形，实时按框内像素的 p1/p99 计算窗值；拖动过程中窗值实时跟随，松开后保留 ROI 框。
 3. **ROI 记录**：把当前 ROI 的原图坐标、尺寸、窗值、模态单位写入操作记录，供回顾/对比。
 4. **探针**：悬停显示原始像素值、模态值（如 CT 的 HU）与当前显示灰度。
-5. **与标注叠加共存**：labelme 多边形标注与 ROI 框各自独立，互不修改数据。
+5. **与标注叠加/编辑共存**：labelme 多边形标注与 ROI 框各自独立；标注支持单选/编辑/隐藏/保存，ROI 不修改标注数据。
 6. **CPU 先交付，GPU 后替换**：CPU 用 65536-LUT；GPU 阶段把同一公式搬到片元着色器，交互与语义不变。
 
-非目标：测量工具、标注编辑、3D、分割、导出报告。ROI 记录是“查看/对比”用途，不是诊断测量。
+非目标（本文范围）：测量工具、3D、分割、导出报告；标注编辑见 [功能设计：标注交互](功能设计-标注交互.md)。ROI 记录是“查看/对比”用途，不是诊断测量。
 
 ### 1.1 典型工作流
 
@@ -29,7 +29,7 @@
 4. 满意后点“记录当前 ROI”，保存原图坐标、尺寸和窗值；可导出 JSON，之后点击记录复现（跨图像会自动切到对应文件）。
 5. 切到下一张时 ROI 框保留；按 `Shift+A` 在新图按同一 ROI 重算，便于对比。
 6. 需要整体对比时用 `0` 重置窗、`1..6` 预设、直方图拖动窗位。
-7. 打开 `~/data/1-views-2` 的 TIFF 时，labelme 多边形自动叠加；ROI 框与标注框可同时显示。
+7. 打开 `~/data/1-views-2` 的 TIFF 时，labelme 多边形自动叠加；ROI 框与标注框可同时显示。按 `E` 进入标注编辑模式可选中、移动、编辑顶点、隐藏单条标注，`Ctrl+S` 保存。
 
 ---
 
@@ -39,7 +39,8 @@
 
 | 操作 | 行为 |
 |---|---|
-| **左键拖动** | **拉框 ROI（核心）**：按框内 p1/p99 实时定窗；拖动中虚线框，松开后实线框 |
+| **左键拖动（ROI 模式）** | **拉框 ROI（核心）**：按框内 p1/p99 实时定窗；拖动中虚线框，松开后实线框 |
+| 左键（标注编辑模式） | 选择标注、拖动整体、拖动顶点；ROI 拉框暂停；详见 [标注交互](功能设计-标注交互.md) |
 | Shift + 左键拖动 | 手动调窗：水平 = 窗宽，垂直 = 窗位；以拖动起点为基准，避免累积误差 |
 | 右键拖动 | 平移 |
 | 滚轮 | 以光标为中心缩放 |
@@ -47,19 +48,31 @@
 | Shift + 滚轮 | 窗位（按当前窗宽比例步进） |
 | 悬停 | 探针：显示原始值、模态值、显示灰度 |
 
+> `E` 在 ROI 模式与标注编辑模式之间切换；右键平移、滚轮缩放始终可用。
+
 ### 2.2 键盘
 
 | 按键 | 行为 |
 |---|---|
-| `0` | 重置窗：优先 DICOM 默认窗，否则 p1/p99 自动窗 |
+| `0` | 重置窗为 p1/p99 自动窗（DICOM 默认窗作为可选按钮，P1） |
 | `A` | 自动窗（整幅 p1/p99） |
 | `Shift + A` | 按当前 ROI 重新定窗（切图后使用） |
 | `1`…`6` | 预设窗（全范围 / 宽 / 中 / 窄 / 低值 / 高值） |
 | `F` | 适应窗口 |
 | `I` | 反色 |
 | `L` | 双线性插值开关（与参考实现一致） |
-| `O` | 标注叠加开关 |
+| `O` | 标注全局显示开关 |
 | `T` | 标注文字开关（避免与 `L` 冲突） |
+| `E` | 切换标注编辑模式（ROI ↔ 标注） |
+| `X` | 标注编辑模式：隐藏/显示选中的单条标注 |
+| `Delete` / `Backspace` | 标注编辑模式：删除选中的标注 |
+| `Ctrl + Z` / `Ctrl + Shift + Z` | 标注编辑模式：撤销 / 重做 |
+| `Ctrl + S` / `Ctrl + D` | 标注编辑模式：保存 / 放弃修改并重新加载 |
+| `Enter` / `Ctrl + Enter` | 记录当前 ROI |
+| `Ctrl + E` | 导出 ROI 记录到当前目录 `roi_records.json` |
+| `Ctrl + I` | 导入当前目录 `roi_records.json` |
+| `Ctrl + 1`…`9` | 复现第 1–9 条 ROI 记录（跨图像自动切换） |
+| `Ctrl + Backspace` | 清空 ROI 记录 |
 | `R` | 顺时针旋转 90° |
 | `H` / `V` | 水平 / 垂直翻转 |
 | `←` / `→` | 窗位微调（Ctrl 更细） |
@@ -70,10 +83,11 @@
 | `Esc` | 取消正在拖动的 ROI；无拖动时清除当前 ROI |
 | `Q` / `Ctrl + Q` | 退出 |
 
-> 与 v0.3 初稿的差异：**左键不再是平移，而是拉框 ROI；平移改到右键**。这与参考实现一致，也符合影像工作站习惯。
+> 与初稿的差异：**左键不再是平移，而是拉框 ROI；平移改到右键**。这与参考实现一致，也符合影像工作站习惯。标注编辑使用独立模式，避免与 ROI 左键冲突。
 
 ### 2.3 ROI 行为细节
 
+- ROI 拉框只在 ROI 模式生效；按 `E` 进入标注编辑模式后，左键用于选择/编辑标注，不再拉框。
 - 拖动起点和终点都投影到**原图坐标**；矩形自动规范化（min/max），越界部分裁剪到图像范围。
 - ROI 宽或高 **< 4 原图像素**：不改变当前窗，状态栏提示“选区太小（至少 4×4）”；松开后清除该无效框。
 - 拖动过程中每次鼠标移动只标记 `roi_dirty`，**每帧最多计算一次 ROI 统计**（合并同一帧内的多个 move 事件）。
@@ -116,7 +130,11 @@
 ## 3. 数据模型（C）
 
 ```c
-/* include/ww/window.h */
+/* 以下类型按模块拆分，为便于阅读合并展示：
+ *   image.h：ww_value_scale、ww_value_exclusion、ww_image
+ *   roi.h：ww_rect、ww_roi_record、ww_interaction
+ *   window.h：ww_window、ww_stats、ww_histogram、ww_voi_mode
+ * window.h 包含 image.h 与 roi.h。 */
 
 typedef struct {
     double level;   /* 窗位（存储域） */
@@ -159,8 +177,8 @@ typedef enum {
 
 typedef struct {
     uint32_t id;
-    char     image_name[128];
-    char     image_path[512];
+    char    *image_name;    /* 动态分配，UTF-8，拥有 */
+    char    *image_path;    /* 动态分配，UTF-8，拥有；避免 512 字节截断 */
     ww_rect  rect;          /* 原图坐标 */
     ww_window window;       /* 存储域窗值 */
     ww_value_scale scale;   /* 用于换算模态值 */
@@ -175,6 +193,9 @@ typedef struct {
     bool   roi_dirty;       /* 本帧需要重新统计 */
     double roi_start_x, roi_start_y;  /* 原图坐标 */
     ww_rect roi;                      /* 原图坐标 */
+
+    /* 标注编辑模式；与 ROI 拉框互斥 */
+    bool   annotation_edit_mode;
 
     /* 手动调窗 */
     bool     window_dragging;
@@ -191,6 +212,8 @@ typedef struct {
 - **ROI 永远存原图坐标**，不存屏幕坐标；缩放/平移/旋转/翻转只影响投影。
 - 窗值内部用**存储域**；UI 显示与 ROI 记录通过 `ww_value_scale` 换算成模态值。
 - `roi_hist` 放在应用状态里复用；不要每次鼠标移动 `malloc(256KB)`。
+- `ww_roi_record` 的路径字段动态分配；复制/导入时深拷贝，清空记录时释放，避免固定 512 字节截断。
+- 标注编辑模式用 `annotation_edit_mode` 标记；进入后 ROI 拉框暂停，退出后恢复。
 
 ### 3.1 ROI 记录：导出 / 导入 / 复现
 
@@ -198,7 +221,7 @@ typedef struct {
 
 每条记录保存：
 
-- 图像名、图像绝对路径（UTF-8）；
+- 图像名、图像绝对路径（UTF-8，动态分配，不截断）；
 - ROI 原图坐标与尺寸；
 - 窗值（存储域）+ `ww_value_scale`（slope/intercept/storage_offset）；
 - 窗值（模态域，便于人读）；
@@ -268,7 +291,7 @@ typedef struct {
 
 ### 4.1 统计：min/max + p1/p99
 
-一次遍历 65536 桶直方图，排除填充值：
+一次遍历 65536 桶直方图，排除填充值；`pixels` 为存储域（有符号已加偏移），统计和窗值都在存储域进行：
 
 ```c
 /* hist 由调用方提供并复用（256 KB），避免放在调用栈上 */
@@ -626,8 +649,9 @@ void   ww_view_image_to_screen(const ww_view *view,
 
 ### 5.3 HiDPI
 
-- 输入事件是窗口逻辑坐标；视口也按逻辑尺寸计算（与参考实现一致）。
-- CPU 渲染缓冲/纹理用物理像素（`SDL_GetWindowSizeInPixels`）；采样时把物理像素换算成逻辑坐标或直接使用 `dpi_scale`。
+- 输入事件是窗口逻辑坐标；视图与 CPU 纹理使用渲染/物理像素。
+- 鼠标事件进入视图/ROI 前先经 `SDL_RenderCoordinatesFromWindow` 转成渲染坐标，避免 Retina 下逻辑/物理坐标混用导致 ROI 框与鼠标错位。
+- CPU 渲染缓冲/纹理用物理像素（`SDL_GetWindowSizeInPixels`）；采样时把物理像素换算成图像坐标。
 - 线宽、虚线长度、字体用 `ui_scale = dpi_scale` 放大。
 - ROI 存原图坐标，不受 DPI 影响。
 
@@ -645,9 +669,10 @@ void   ww_view_image_to_screen(const ww_view *view,
      rgba = lut[raw]
 3. 上传屏幕大小的 ARGB8888 纹理
 4. 画图像纹理
-5. 画标注多边形（若有）
-6. 画 ROI 框（虚线/实线）
-7. 画窗值文字 / 探针 / UI（Nuklear）
+5. 画标注多边形（若有；隐藏形状跳过）
+6. 画选中高亮 / 顶点手柄（编辑模式）
+7. 画 ROI 框（虚线/实线）
+8. 画窗值文字 / 探针 / UI（Nuklear）
 ```
 
 - 图像纹理 = 屏幕大小，不随原图尺寸增长。
@@ -667,12 +692,12 @@ void   ww_view_image_to_screen(const ww_view *view,
 ### 6.3 与标注叠加的层级
 
 ```text
-图像 → labelme 多边形/标签 → ROI 框 → 窗值浮层 → UI 面板
+图像 → labelme 多边形/标签 → 选中高亮/顶点手柄 → ROI 框 → 窗值浮层 → UI 面板
 ```
 
 - ROI 框始终在最上层（交互反馈优先）。
 - 标注坐标也经同一个 `ww_view_image_to_screen` 投影，旋转/翻转/缩放后跟随图像。
-- `O` 控制标注；`T` 控制标注文字；ROI 框不受 `O/T` 影响。
+- `O` 控制标注全局显示；`T` 控制标注文字；`X` 控制选中单条；`E` 切换编辑模式；ROI 框不受 `O/T/X/E` 影响。
 - ROI 记录与标注数据完全分离，不修改 JSON。
 
 ---
@@ -680,10 +705,11 @@ void   ww_view_image_to_screen(const ww_view *view,
 ## 7. 状态机
 
 ```text
-IDLE
+IDLE（ROI 模式）
  ├─ 左键按下（无 Shift）→ ROI_DRAG
  ├─ Shift+左键按下      → WINDOW_DRAG
- └─ 右键按下            → PAN_DRAG
+ ├─ 右键按下            → PAN_DRAG
+ └─ E                   → ANNOTATION_IDLE（标注编辑模式）
 
 ROI_DRAG
  ├─ 鼠标移动 → 更新 roi（原图坐标），标记 roi_dirty
@@ -701,10 +727,12 @@ PAN_DRAG
  └─ 右键松开 → IDLE
 ```
 
+标注编辑模式使用独立状态机（`ANNOTATION_IDLE` / `ANNOTATION_DRAG_SHAPE` / `ANNOTATION_DRAG_VERTEX`），详见 [功能设计：标注交互](功能设计-标注交互.md)。`E` 在两种模式间切换时强制回到 IDLE；标注编辑模式下左键不进入 ROI_DRAG。
+
 - UI 正在使用鼠标（面板/滚动条/输入框）时不进入拖拽。
 - 无图像时忽略。
-- 图像切换：强制回 IDLE；**保留当前 ROI 框**（按新图裁剪显示）；历史记录保留。
-- `Ctrl+R`：清空 ROI、窗值、反色、插值、方向、视口。
+- 图像切换：强制回 IDLE；**保留当前 ROI 框**（按新图裁剪显示）；历史记录保留；标注编辑模式退出，未保存修改按提示处理。
+- `Ctrl+R`：清空 ROI、窗值、反色、插值、方向、视口；不修改标注文件。
 
 ---
 
@@ -717,6 +745,8 @@ PAN_DRAG
 | CPU 视口渲染（2560×1440） | 1–2.5 ms |
 | 拖框一帧总计 | < 5 ms（≥ 60 fps 预算内） |
 | 直方图（256 桶，整图） | 首图一次，约 5–10 ms |
+| 标注命中测试（≤1000 顶点） | < 0.1 ms |
+| 标注保存（1–10 KB JSON，原子写） | < 10 ms |
 
 措施：
 
@@ -726,6 +756,7 @@ PAN_DRAG
 - 调窗只重建 LUT，不重新解码/上传原图。
 - 55 个 DICOM 的目录浏览只保留当前图像；ROI 只作用于当前图像。
 - 预览/降采样大图：ROI 统计在预览上做；松开后可选择 1:1 区域读取精确重算（P1）。
+- 标注编辑只更新局部几何与撤销栈，不重新解析 JSON；保存才写文件。
 
 ---
 
@@ -753,8 +784,9 @@ PAN_DRAG
 - `screen_to_image(image_to_screen(p)) ≈ p`，覆盖缩放、平移、旋转 0/90/180/270、翻转组合。
 - ROI 拖到图像外：裁剪；反向拖动：规范化；NaN/Inf：忽略。
 - ROI <4×4：窗值不变；释放后清除框。
-- 状态机：左键/Shift+左键/右键互斥；Esc 取消；UI 捕获鼠标时不触发。
+- 状态机：左键/Shift+左键/右键互斥；Esc 取消；UI 捕获鼠标时不触发；`E` 切换模式后左键不误触发 ROI。
 - HiDPI：逻辑/物理坐标换算后 ROI 仍对齐。
+- 标注选择/编辑/隐藏/保存测试见 [功能设计：标注交互](功能设计-标注交互.md)。
 
 #### 9.2.1 ROI 记录 / 导出 / 复现
 
@@ -784,7 +816,7 @@ PAN_DRAG
 
 ---
 
-## 10. 与 v0.3 架构的集成
+## 10. 与 v0.4 架构的集成
 
 ### 10.1 新增/修改模块
 
@@ -796,17 +828,21 @@ src/core/
   window.c             # 统计、自动窗、ROI 窗、拖动、预设、voi_ratio
   roi.c                # 矩形规范化/裁剪/记录
   view.c               # 扩展方向变换
+  annotations.c        # 标注选择/命中/编辑/撤销（与 ROI 独立）
 src/io/
   roi_json.c           # ROI 记录导出/导入（cJSON、原子写）
+  labelme.c            # labelme JSON 解析/保存
 src/ui/
-  input.c              # 鼠标/键盘状态机
-  overlay.c            # ROI 框/窗值文字/探针
+  input.c              # 鼠标/键盘状态机（ROI 与标注模式切换）
+  overlay.c            # ROI 框/窗值文字/探针/标注选中高亮
   histogram.c          # 256 桶直方图绘制/交互
-  ui.c                 # 面板/记录面板
+  ui.c                 # 面板/记录面板/标注列表
 tests/
   test_window.c        # 移植参考测试
   test_roi.c           # 坐标/状态机/边界
   test_roi_io.c        # 导出/导入/复现/跨图
+  test_annotations.c   # 选择/编辑/隐藏/撤销
+  test_labelme.c       # 解析/保存 round-trip
 ```
 
 ### 10.2 渲染器接口
@@ -818,6 +854,8 @@ typedef struct ww_renderer {
     void (*set_transform)(void *context, const ww_view *view);
     void (*draw_image)(void *context, const ww_image *image,
                        const uint8_t lut[65536]);
+    void (*draw_annotations)(void *context, const ww_annotations *annotations,
+                             const ww_view *view, bool edit_mode);
     void (*draw_roi)(void *context, ww_rect screen_rect, bool active);
     /* ... */
 } ww_renderer;
@@ -825,36 +863,42 @@ typedef struct ww_renderer {
 
 - CPU 实现：LUT + 屏幕缓冲 + SDL_Renderer。
 - GPU 实现：R16_UNORM + 着色器 + 2D 标注管线。
-- 应用层只调 `set_window` / `set_transform` / `draw_roi`，不关心后端。
+- 应用层只调 `set_window` / `set_transform` / `draw_annotations` / `draw_roi`，不关心后端。
 
 ### 10.3 应用状态
 
-在 v0.3 的 `ww_app_state` 中增加：
+在 v0.4 的 `ww_app_state` 中增加：
 
 ```c
 ww_window window;              /* 当前窗 */
 ww_stats stats;                /* 整图统计 */
 ww_histogram histogram;        /* 256 桶 */
 ww_view view;                  /* scale/x/y/rotation/flip */
-ww_interaction interaction;    /* ROI/拖动状态 */
-ww_roi_record records[64];     /* 操作记录 */
+ww_interaction interaction;    /* ROI/拖动/标注模式状态 */
+ww_roi_record *records;        /* 动态数组，导入上限 10,000 */
 size_t record_count;
+size_t record_capacity;
 bool invert, linear_filter;
 ww_voi_mode voi_mode;
 
+/* 标注 */
+ww_annotations annotations;    /* 当前图像标注、选中、dirty */
+bool annotation_edit_mode;     /* 与 interaction.annotation_edit_mode 同步 */
+
 /* 点击记录复现（跨图像时异步） */
 bool replay_pending;
-char replay_path[512];
+char *replay_path;             /* 动态分配，UTF-8 */
 ww_roi_record replay_record;
 bool reapply_roi_on_switch;    /* 可选：切图自动按 ROI 重算，默认 false */
 ```
 
 ### 10.4 与标注的配合
 
-- labelme 解析在 `labelme.c`；ROI 在 `roi.c`，两者独立。
-- 渲染顺序：图像 → 标注 → ROI → 文字 → UI。
-- 标注开关 `O` / `T`；ROI 常显。
-- ROI 记录导出到独立的 `roi_records.json`，**不修改 labelme JSON**；导入只追加记录，不自动加载图像。
+- labelme 解析/保存在 `labelme.c`；标注选择/编辑在 `annotations.c`；ROI 在 `roi.c`，三者独立。
+- 渲染顺序：图像 → 标注 → 选中高亮/顶点手柄 → ROI → 文字 → UI。
+- 标注开关 `O` 全局、`T` 文字、`X` 单条隐藏；`E` 标注编辑模式；`Ctrl+S` 保存。
+- ROI 记录导出到独立的 `roi_records.json`，**不修改 labelme JSON**；标注保存只写回 labelme JSON；导入 ROI 记录只追加，不自动加载图像。
+- ROI 拉框与标注编辑互斥：编辑模式下左键不拉框；退出模式后恢复。
 
 ---
 
@@ -868,7 +912,7 @@ bool reapply_roi_on_switch;    /* 可选：切图自动按 ROI 重算，默认 f
 | F4 | 真实 TIFF/DICOM 联调、跨图保留、性能、边界、文档 | 2–3 天 |
 | **合计** | | **约 2–2.5 周** |
 
-对应 v0.3 的 M1–M3，不改变总里程碑。
+对应 v0.4 的 M1–M3；标注编辑增加 M3 工作量，详见解决方案设计里程碑。
 
 ---
 
@@ -897,7 +941,7 @@ bool reapply_roi_on_switch;    /* 可选：切图自动按 ROI 重算，默认 f
 | 默认 VOI | 简化公式 | **DICOM 精确**（可切简化/SIGMOID） |
 | 浮点 | 支持 | P2 |
 | 大图细节 | 4×4096² 纹理数组 + 区域读取 | P1（先全量解码 7.56 MP 数据） |
-| 标注 | 无 | labelme 多边形叠加 |
+| 标注 | 无 | labelme 多边形叠加 + 单条选择/移动/顶点编辑/删除/隐藏/撤销/保存 |
 | ROI 统计 | 预览/全量按纹理尺寸 | 全量精确；预览近似并标注，P1 支持 1:1 区域精确重算 |
 | ROI 记录 | 有 | 有（同类字段）+ JSON 导出/导入 + 点击复现 + 跨图像保留 |
 
@@ -908,18 +952,20 @@ bool reapply_roi_on_switch;    /* 可选：切图自动按 ROI 重算，默认 f
 1. 左键拖框，窗值随拖动实时变化；松开后 ROI 框保留，虚线变实线。
 2. ROI <4×4 不改变窗值，给出提示。
 3. Shift+左键可手动调窗；右键平移；滚轮缩放；Ctrl/Shift+滚轮调窗宽/窗位。
-4. `0` 重置窗（DICOM 默认 → 自动）、`A` 自动窗、`Shift+A` 按 ROI 重算、`1..6` 预设、`Ctrl+R` 重置图像。
+4. `0` 重置窗为自动窗、`A` 自动窗、`Shift+A` 按 ROI 重算、`1..6` 预设、`Ctrl+R` 重置图像。
 5. 直方图高亮当前窗，p1/p99 黄线，拖动可移动窗位。
 6. 探针显示原始值、HU（若有）、显示灰度。
-7. ROI 记录可保存/清空，记录原图坐标、尺寸、窗值与单位。
+7. ROI 记录可保存/清空，记录原图坐标、尺寸、窗值与单位；默认导出到当前目录 `roi_records.json`。
 8. ROI 记录可导出 JSON、导入 JSON；导出→导入 round-trip 一致。
-9. 点击记录可复现：同一图像立即恢复；不同图像异步加载后恢复；缺失文件报错且不破坏当前状态。
+9. 记录可复现：同一图像立即恢复；不同图像加载后恢复（当前同步，M4 改异步）；缺失文件报错且不破坏当前状态。
 10. 切换图像时 ROI 框保留；不同尺寸图像按裁剪显示；`Shift+A` 在新图重算。
 11. ROI 框在缩放/平移/旋转/翻转后仍对齐。
 12. 真实 DICOM 默认窗几乎全黑，拉框/自动窗后可见；TIFF 大端/小端均正确。
 13. 7.5 MP 图像连续拖框 ≥30 fps；ROI 统计 <2 ms。
 14. CPU/GPU 同一窗值输出逐像素一致（±1）。
-15. 标注与 ROI 同时显示，互不修改数据。
+15. 标注与 ROI 同时显示，互不修改数据；`E` 模式切换后左键语义正确。
+16. 标注可单条选择、整体移动、顶点编辑、删除、隐藏、撤销/重做；`Ctrl+S` 保存后重新加载一致。
+17. 标注保存保留未知字段；编辑带 `mask` 的形状有提示；未保存修改切换/退出有提示。
 
 ---
 

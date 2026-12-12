@@ -1,0 +1,106 @@
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <ww/annotations.h>
+
+static int g_failures;
+
+static void check(bool condition, const char *what)
+{
+    printf("  [%s] %s\n", condition ? "OK" : "FAIL", what);
+    if (!condition) ++g_failures;
+}
+
+static char *read_text(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    rewind(file);
+    char *text = malloc((size_t)size + 1);
+    if (!text) {
+        fclose(file);
+        return NULL;
+    }
+    size_t read_count = fread(text, 1, (size_t)size, file);
+    fclose(file);
+    text[read_count] = 0;
+    return text;
+}
+
+int main(void)
+{
+    char image_path[256];
+    char json_path[300];
+    snprintf(image_path, sizeof(image_path), "/tmp/wwview_labelme_%ld.tif",
+             (long)getpid());
+    snprintf(json_path, sizeof(json_path), "%s.json", image_path);
+
+    const char *json =
+        "{"
+        "\"version\":\"4.2.5\",\"flags\":{},\"custom\":42,"
+        "\"imagePath\":\"case.tif\",\"imageData\":null,"
+        "\"imageHeight\":100,\"imageWidth\":100,"
+        "\"shapes\":["
+        "{\"label\":\"lesion\",\"points\":[[10,10],[50,10],[50,50],[10,50]],"
+        "\"group_id\":null,\"shape_type\":\"polygon\","
+        "\"flags\":{\"x\":1},\"mask\":\"old\"},"
+        "{\"label\":\"line\",\"points\":[[1,1],[2,2]],"
+        "\"shape_type\":\"line\",\"custom_shape\":7}"
+        "]"
+        "}";
+
+    FILE *file = fopen(json_path, "wb");
+    if (!file) return 1;
+    fputs(json, file);
+    fclose(file);
+
+    ww_annotations annotations;
+    ww_annotations_init(&annotations);
+
+    printf("1) load\n");
+    check(ww_annotations_load(&annotations, image_path) == WW_OK, "load ok");
+    check(annotations.count == 2, "two shapes");
+    check(annotations.shapes[0].point_count == 4, "polygon points");
+    check(!strcmp(annotations.shapes[0].label, "lesion"), "label");
+    check(fabs(annotations.shapes[0].points[2] - 50.0) < 1e-9, "coordinate");
+
+    printf("2) edit / save preserves unknown fields\n");
+    ww_annotation_move_vertex(&annotations, 0, 1, 60, 10);
+    check(ww_annotations_save(&annotations) == WW_OK, "save ok");
+    check(!annotations.dirty, "dirty cleared");
+
+    char *text = read_text(json_path);
+    check(text && strstr(text, "4.2.5") != NULL, "version preserved");
+    check(text && strstr(text, "\"custom\"") != NULL, "top-level unknown");
+    check(text && strstr(text, "\"flags\"") != NULL, "shape unknown");
+    check(text && strstr(text, "\"custom_shape\"") != NULL,
+          "second shape unknown");
+    check(text && strstr(text, "\"mask\"") == NULL,
+          "edited shape mask removed");
+    free(text);
+
+    printf("3) reload edited file\n");
+    check(ww_annotations_load(&annotations, image_path) == WW_OK, "reload");
+    check(fabs(annotations.shapes[0].points[2] - 60.0) < 1e-9,
+          "edited coordinate persisted");
+
+    printf("4) delete / save\n");
+    check(ww_annotation_delete(&annotations, 1), "delete shape");
+    check(ww_annotations_save(&annotations) == WW_OK, "save after delete");
+    check(ww_annotations_load(&annotations, image_path) == WW_OK, "reload");
+    check(annotations.count == 1, "one shape remains");
+
+    ww_annotations_free(&annotations);
+    unlink(json_path);
+    unlink(image_path);
+
+    printf("\n%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL",
+           g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,91 @@
+#ifndef WW_APP_H
+#define WW_APP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <SDL3/SDL.h>
+
+#include <ww/ww.h>
+
+#include "font.h"
+
+typedef struct ww_app_state {
+    SDL_Window       *window;
+    SDL_Renderer     *renderer;
+    ww_cpu_renderer  *cpu_renderer;
+    ww_font          *font;
+
+    ww_image         *image;
+    ww_stats          stats;
+    uint32_t         *histogram;
+    uint32_t         *roi_histogram;
+    ww_histogram      histogram_view;
+    ww_interaction    interaction;
+    ww_window         window_setting;
+    ww_view           view;
+    ww_voi_mode       voi_mode;
+    bool              invert;
+
+    uint8_t           lut[65536];
+    char             *path;
+    char            **files;
+    size_t            file_count;
+    size_t            file_index;
+    char             *directory;
+    ww_roi_record    *records;
+    size_t            record_count;
+    size_t            record_capacity;
+    uint32_t          next_record_id;
+
+    ww_annotations    annotations;
+    bool              show_annotations;
+    bool              show_labels;
+    bool              annotation_dragging;
+    bool              annotation_drag_pushed;
+    int32_t           annotation_drag_shape;
+    int32_t           annotation_drag_vertex;
+    double            annotation_last_image_x;
+    double            annotation_last_image_y;
+    bool              label_editing;
+    char              label_edit_buffer[128];
+
+    bool              running;
+    bool              dirty;
+    bool              fit_to_window;
+
+    bool              panning;
+    float             pan_x;
+    float             pan_y;
+
+    bool              cursor_valid;
+    double            cursor_image_x;
+    double            cursor_image_y;
+    uint16_t          cursor_value;
+} ww_app_state;
+
+int  ww_app_run(const char *path);
+
+bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event);
+void ww_app_rebuild_lut(ww_app_state *state);
+void ww_app_apply_auto_window(ww_app_state *state);
+void ww_app_reset_window(ww_app_state *state);
+void ww_app_apply_preset(ww_app_state *state, size_t index);
+bool ww_app_apply_roi_window(ww_app_state *state);
+void ww_app_clear_roi(ww_app_state *state);
+void ww_app_reset(ww_app_state *state);
+bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state);
+bool ww_app_record_roi(ww_app_state *state);
+bool ww_app_replay_record(ww_app_state *state, size_t index);
+void ww_app_clear_records(ww_app_state *state);
+bool ww_app_switch_image(ww_app_state *state, int delta);
+bool ww_app_export_records(ww_app_state *state);
+bool ww_app_import_records(ww_app_state *state);
+void ww_app_render(ww_app_state *state);
+void ww_app_update_title(ww_app_state *state);
+void ww_app_update_cursor(ww_app_state *state, float screen_x, float screen_y);
+void ww_app_rebuild_font(ww_app_state *state);
+
+void ww_overlay_draw(const ww_app_state *state);
+
+#endif

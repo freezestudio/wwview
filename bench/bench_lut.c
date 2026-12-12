@@ -52,10 +52,11 @@ static uint8_t voi_linear_dicom(double value, double center, double width)
     }
 }
 
+/* 与设计一致：raw 为 16 位无符号存储值，LUT 覆盖 0..65535 */
 static void lut_build(uint8_t lut[65536], double center, double width)
 {
     for (uint32_t i = 0; i < 65536; ++i) {
-        lut[i] = voi_linear_dicom((double)(int16_t)i, center, width);
+        lut[i] = voi_linear_dicom((double)i, center, width);
     }
 }
 
