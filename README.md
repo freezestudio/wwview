@@ -2,7 +2,7 @@
 
 纯 C17 的 16 位 TIFF/DICOM 医学图像窗宽窗位（WW/WL）查看器。仓库、产品与可执行文件名统一为 `wwview`。
 
-当前状态：**M4 完成**：RLE Lossless、CJK 字体、Nuklear 控制面板（含 ROI/标注列表）、多帧播放和异步解码均已接入；剩余打包/CI 与 GPU 二阶段。
+当前状态：**M4 完成**：RLE Lossless、CJK 字体、Nuklear 控制面板（含 ROI/标注列表）、多帧播放、异步解码、**图像 LRU 缓存**、**CMake 安装规则** 与 **三平台 CI / ASan+UBSan** 均已接入；剩余 GPU 二阶段与签名/公证。
 
 ## 命名约定
 
@@ -37,7 +37,7 @@
 | 渲染（二阶段） | SDL3 GPU（Metal/D3D12/Vulkan） |
 | 构建 | CMake + vcpkg manifest（macOS 开发可用 Homebrew） |
 
-## 构建与运行（M3）
+## 构建与运行
 
 依赖：SDL3、libtiff。macOS Homebrew：
 
@@ -50,7 +50,25 @@ ctest --test-dir build --output-on-failure
 ./build/wwview ~/data/1-views-2/0015-1.tif
 ```
 
-M3 已支持：
+构建选项：
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `WW_BUILD_TESTS` | `ON` | 构建并注册单元测试 |
+| `WW_ENABLE_SANITIZERS` | `OFF` | Clang/GCC 下启用 ASan + UBSan |
+
+```bash
+# 安装
+cmake --install build --prefix /usr/local
+
+# 本地检查内存/未定义行为
+cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWW_ENABLE_SANITIZERS=ON
+cmake --build build-san && ctest --test-dir build-san --output-on-failure
+```
+
+CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构建并运行测试，另有 Ubuntu ASan+UBSan 任务。
+
+功能已支持：
 
 - DICOM Part 10，Implicit/Explicit VR LE/BE，未压缩 8/16 位；
 - TIFF 8/16 位、大小端、条带读取（libtiff 处理压缩/字节序）；
@@ -70,6 +88,7 @@ M3 已支持：
 - **RLE Lossless DICOM 解码**：PackBits 解压、16 位字节平面重组、符号/位深规范化；支持单帧与多帧 BOT 分帧；
 - **多帧播放**：未压缩/RLE 多帧 DICOM，`[`/`]` 切图像、`,`/`.` 切帧，逐帧统计/自动窗；
 - **异步解码**：图像切换在工作线程完成，加载期间 UI 不阻塞；
+- **图像 LRU 缓存**：缓存已解码图像（4 张 / 512 MB 上限），切换或复现记录命中缓存时不再重复解码；当前显示图像由应用持有，不参与淘汰；
 - **CJK 标签字体**：stb_truetype 按标注字符烘焙图集，中文标签正常显示；
 - **Nuklear 控制面板**：窗位/窗宽滑块、自动/重置/适应、6 个预设、反色、标注显示/编辑、ROI 记录与导入导出、上一张/下一张；
 - **ROI/标注列表**：点击记录复现，点击标注选中，隐藏/删除选中标注；
@@ -78,7 +97,7 @@ M3 已支持：
 
 已用本机数据验证：55 个 Implicit LE DICOM + 6 个大小端 TIFF 全部加载；`dcmconv +te/+tb` 生成的 Explicit LE/BE 统计一致；`dcmcrle` 生成的 RLE 文件解码后统计与原始一致；`tests/fixtures/multiframe*.dcm` 验证 2 帧未压缩/RLE 解码与帧切换。
 
-尚未接入：打包/CI、GPU 二阶段渲染、更完整的 Nuklear 主题/布局。
+尚未接入：GPU 二阶段渲染、更完整的 Nuklear 主题/布局、签名/公证与三平台安装包。
 
 ## 实际数据勘察（本机）
 
@@ -129,6 +148,6 @@ M1 ROI：3008×2512 全图 ROI 步进采样（≤500k 样本）约 **0.45 ms**�
 
 ## 下一步
 
-1. 工程化：CMake 安装规则、三平台 CI、ASan/UBSan、打包/签名。
+1. 打包/签名：三平台安装包、macOS Universal + 公证、Windows 签名。
 2. 测试：补 12 位有符号、MONOCHROME1、Padding、Deflated/JPEG 不支持提示等回归样本。
 3. GPU 二阶段（可选）：SDL3 GPU + 着色器，保持 CPU/GPU 逐像素一致。

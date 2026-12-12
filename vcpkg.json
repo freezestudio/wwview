@@ -4,7 +4,6 @@
   "description": "16-bit TIFF/DICOM window width / window level viewer",
   "dependencies": [
     "sdl3",
-    "tiff",
-    "cjson"
+    "tiff"
   ]
 }

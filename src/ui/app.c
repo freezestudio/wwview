@@ -7,6 +7,7 @@
 
 #include "app.h"
 #include "nuklear_ui.h"
+#include "../core/cache.h"
 
 struct ww_load_task {
     char          *path;
@@ -359,6 +360,31 @@ static void update_file_index(ww_app_state *state, const char *path)
     }
 }
 
+/* 把上一张图像交还缓存；没有缓存或缓存不可用时直接释放。
+ * path 的所有权一并转移，函数返回后不再使用。 */
+static void retire_image(ww_app_state *state, char *path, ww_image *image)
+{
+    if (!image) {
+        free(path);
+        return;
+    }
+    if (state->cache && path && ww_cache_put(state->cache, path, image)) {
+        free(path);
+        return;
+    }
+    ww_image_free(image);
+    free(path);
+}
+
+/* 命中缓存时直接取走图像，避免重复解码。 */
+static ww_image *take_cached_image(ww_app_state *state, const char *path)
+{
+    if (!state->cache || !path) return NULL;
+    ww_image *image = ww_cache_take(state->cache, path);
+    if (image) printf("cache hit: %s\n", path);
+    return image;
+}
+
 static bool apply_loaded_image(ww_app_state *state, ww_image *image,
                                const char *path, bool keep_state)
 {
@@ -382,13 +408,14 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
 
     free(state->histogram);
     free(state->roi_histogram);
-    ww_image_free(state->image);
-    free(state->path);
+    ww_image *previous_image = state->image;
+    char *previous_path = state->path;
 
     state->histogram = histogram;
     state->roi_histogram = roi_histogram;
     state->image = image;
     state->path = new_path;
+    retire_image(state, previous_path, previous_image);
     state->frame_index = 0;
     compute_frame_stats(state);
     state->cursor_valid = false;
@@ -480,11 +507,15 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
         return false;
     }
 
-    ww_image *image = NULL;
-    ww_error error = ww_image_load(path, &image);
-    if (error != WW_OK) {
-        fprintf(stderr, "failed to load %s: %s\n", path, ww_error_string(error));
-        return false;
+    ww_image *image = take_cached_image(state, path);
+    ww_error error = WW_OK;
+    if (!image) {
+        error = ww_image_load(path, &image);
+        if (error != WW_OK) {
+            fprintf(stderr, "failed to load %s: %s\n", path,
+                    ww_error_string(error));
+            return false;
+        }
     }
 
     if (!apply_loaded_image(state, image, path, keep_state)) {
@@ -497,6 +528,15 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
 static bool start_async_load(ww_app_state *state, const char *path)
 {
     if (!state || state->loading || !path) return false;
+
+    ww_image *cached = take_cached_image(state, path);
+    if (cached) {
+        if (!apply_loaded_image(state, cached, path, true)) {
+            ww_image_free(cached);
+            return false;
+        }
+        return true;
+    }
 
     ww_load_task *task = calloc(1, sizeof(*task));
     if (!task) return false;
@@ -799,6 +839,7 @@ static void free_state(ww_app_state *state)
     ww_font_destroy(state->font);
     state->font = NULL;
     ww_image_free(state->image);
+    ww_cache_destroy(state->cache);
 
     state->histogram = NULL;
     state->roi_histogram = NULL;
@@ -810,6 +851,7 @@ static void free_state(ww_app_state *state)
     state->record_count = 0;
     state->record_capacity = 0;
     state->image = NULL;
+    state->cache = NULL;
 }
 
 int ww_app_run(const char *path)
@@ -852,6 +894,8 @@ int ww_app_run(const char *path)
     state.renderer = renderer;
     state.running = true;
     state.next_record_id = 1;
+    state.cache = ww_cache_create(4, 512u * 1024u * 1024u);
+    if (!state.cache) fprintf(stderr, "image cache unavailable; loading each file\n");
     ww_annotations_init(&state.annotations);
     state.font = ww_font_create_default(renderer, 16.0f);
     if (!ww_ui_init(window, renderer)) {

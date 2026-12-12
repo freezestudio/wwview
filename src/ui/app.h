@@ -11,6 +11,7 @@
 #include "font.h"
 
 typedef struct ww_load_task ww_load_task;
+typedef struct ww_cache ww_cache;
 
 typedef struct ww_app_state {
     SDL_Window       *window;
@@ -19,6 +20,7 @@ typedef struct ww_app_state {
     ww_font          *font;
 
     ww_image         *image;
+    ww_cache         *cache;
     uint32_t          frame_index;
     ww_stats          stats;
     uint32_t         *histogram;

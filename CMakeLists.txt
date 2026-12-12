@@ -1,9 +1,23 @@
 cmake_minimum_required(VERSION 3.24)
-project(wwview C)
+project(wwview VERSION 0.1.0 LANGUAGES C)
+
+include(GNUInstallDirs)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+
+option(WW_BUILD_TESTS "Build wwview unit tests" ON)
+option(WW_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+if(WW_ENABLE_SANITIZERS)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    else()
+        message(WARNING "WW_ENABLE_SANITIZERS is only supported with Clang/GNU C compilers")
+    endif()
+endif()
 
 if(APPLE)
     list(APPEND CMAKE_PREFIX_PATH
@@ -19,6 +33,7 @@ find_package(TIFF REQUIRED)
 
 add_library(wwcore STATIC
     src/core/annotations.c
+    src/core/cache.c
     src/core/error.c
     src/core/image.c
     src/core/lut.c
@@ -60,14 +75,24 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-null-pointer-subtraction")
 endif()
 
-enable_testing()
-foreach(test_name annotations dicom image labelme window lut roi roi_io view)
-    add_executable(test_${test_name} tests/test_${test_name}.c)
-    target_link_libraries(test_${test_name} PRIVATE wwcore)
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME ${test_name} COMMAND test_${test_name})
-endforeach()
-target_compile_definitions(test_dicom PRIVATE
-    WW_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+install(TARGETS wwview
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(TARGETS wwcore
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+if(WW_BUILD_TESTS)
+    enable_testing()
+    foreach(test_name annotations cache dicom image labelme window lut roi roi_io view)
+        add_executable(test_${test_name} tests/test_${test_name}.c)
+        target_link_libraries(test_${test_name} PRIVATE wwcore)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        add_test(NAME ${test_name} COMMAND test_${test_name})
+    endforeach()
+    target_compile_definitions(test_dicom PRIVATE
+        WW_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+endif()
