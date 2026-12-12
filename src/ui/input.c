@@ -374,6 +374,12 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         case SDLK_RIGHTBRACKET:
             ww_app_switch_image(state, 1);
             break;
+        case SDLK_COMMA:
+            ww_app_switch_frame(state, -1);
+            break;
+        case SDLK_PERIOD:
+            ww_app_switch_frame(state, 1);
+            break;
         case SDLK_1:
             if (control) ww_app_replay_record(state, 0);
             else ww_app_apply_preset(state, 0);

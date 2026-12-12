@@ -179,8 +179,10 @@ typedef struct {
     uint32_t id;
     char    *image_name;    /* 动态分配，UTF-8，拥有 */
     char    *image_path;    /* 动态分配，UTF-8，拥有；避免 512 字节截断 */
+    uint32_t frame;         /* 帧号，单帧为 0 */
     ww_rect  rect;          /* 原图坐标 */
     ww_window window;       /* 存储域窗值 */
+    ww_window window_modality; /* 模态域窗值 */
     ww_value_scale scale;   /* 用于换算模态值 */
     char     modality_unit[16];
 } ww_roi_record;
@@ -222,6 +224,7 @@ typedef struct {
 每条记录保存：
 
 - 图像名、图像绝对路径（UTF-8，动态分配，不截断）；
+- 帧号（多帧图像；单帧为 0）；
 - ROI 原图坐标与尺寸；
 - 窗值（存储域）+ `ww_value_scale`（slope/intercept/storage_offset）；
 - 窗值（模态域，便于人读）；
@@ -239,6 +242,7 @@ typedef struct {
       "id": 1,
       "image_name": "20250630_144048.dcm",
       "image_path": "/path/to/SRb1/20250630_144048.dcm",
+      "frame": 0,
       "rect": { "x": 1200.0, "y": 800.0, "width": 512.0, "height": 512.0 },
       "window_storage": { "level": 32768.0, "width": 65535.0 },
       "window_modality": { "level": 32768.0, "width": 65535.0 },

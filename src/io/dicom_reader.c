@@ -555,11 +555,32 @@ ww_error ww_dicom_get_meta(ww_dicom *dicom, ww_dicom_meta *out)
     return WW_OK;
 }
 
-static ww_error collect_fragments(ww_dicom *dicom, uint8_t **out,
-                                  size_t *out_size)
+typedef struct {
+    const uint8_t *data;
+    size_t         length;
+    size_t         item_offset;
+} ww_fragment;
+
+typedef struct {
+    ww_fragment *items;
+    size_t       count;
+    size_t       capacity;
+    uint32_t    *bot;
+    size_t       bot_count;
+    size_t       first_item_offset;
+    size_t       end_offset;
+} ww_fragment_list;
+
+static void fragment_list_free(ww_fragment_list *list)
 {
-    *out = NULL;
-    *out_size = 0;
+    free(list->items);
+    free(list->bot);
+    *list = (ww_fragment_list){0};
+}
+
+static ww_error collect_fragments(ww_dicom *dicom, ww_fragment_list *list)
+{
+    *list = (ww_fragment_list){0};
 
     size_t position = dicom->pixel_offset;
     if (position + 8 > dicom->size) return WW_ERR_CORRUPT;
@@ -570,13 +591,22 @@ static ww_error collect_fragments(ww_dicom *dicom, uint8_t **out,
     if (group != 0xFFFE || element != 0xE000) return WW_ERR_CORRUPT;
     position += 8;
     if (position + length > dicom->size) return WW_ERR_CORRUPT;
-    position += length; /* Basic Offset Table */
 
-    uint8_t *buffer = NULL;
-    size_t total = 0;
-    size_t capacity = 0;
+    if (length > 0) {
+        if (length % 4 != 0) return WW_ERR_CORRUPT;
+        list->bot_count = length / 4;
+        list->bot = malloc(list->bot_count * sizeof(uint32_t));
+        if (!list->bot) return WW_ERR_OOM;
+        for (size_t i = 0; i < list->bot_count; ++i) {
+            list->bot[i] =
+                read_uint32(dicom->buffer + position + i * 4, false);
+        }
+    }
+    position += length; /* Basic Offset Table */
+    list->first_item_offset = position;
 
     while (position + 8 <= dicom->size) {
+        size_t item_offset = position;
         group = read_uint16(dicom->buffer + position, false);
         element = read_uint16(dicom->buffer + position + 2, false);
         length = read_uint32(dicom->buffer + position + 4, false);
@@ -585,36 +615,102 @@ static ww_error collect_fragments(ww_dicom *dicom, uint8_t **out,
 
         if (element == 0xE0DD) break;
         if (element != 0xE000 || length == 0xFFFFFFFFu) {
-            free(buffer);
+            fragment_list_free(list);
             return WW_ERR_CORRUPT;
         }
         if (position + length > dicom->size) {
-            free(buffer);
+            fragment_list_free(list);
             return WW_ERR_CORRUPT;
         }
 
-        if (total + length > capacity) {
-            size_t next = capacity ? capacity : 4096;
-            while (next < total + length) next *= 2;
-            uint8_t *resized = realloc(buffer, next);
+        if (list->count == list->capacity) {
+            size_t next = list->capacity ? list->capacity * 2 : 8;
+            ww_fragment *resized =
+                realloc(list->items, next * sizeof(ww_fragment));
             if (!resized) {
-                free(buffer);
+                fragment_list_free(list);
                 return WW_ERR_OOM;
             }
-            buffer = resized;
-            capacity = next;
+            list->items = resized;
+            list->capacity = next;
         }
-        memcpy(buffer + total, dicom->buffer + position, length);
-        total += length;
+        list->items[list->count].data = dicom->buffer + position;
+        list->items[list->count].length = length;
+        list->items[list->count].item_offset = item_offset;
+        ++list->count;
+        list->end_offset = position + length;
         position += length;
     }
 
-    if (total == 0) {
+    if (list->count == 0) {
+        fragment_list_free(list);
+        return WW_ERR_CORRUPT;
+    }
+    return WW_OK;
+}
+
+static ww_error build_frame_buffer(const ww_fragment_list *list,
+                                   size_t start_offset, size_t end_offset,
+                                   uint8_t **out, size_t *out_size)
+{
+    *out = NULL;
+    *out_size = 0;
+
+    size_t start_index = SIZE_MAX;
+    size_t start_skip = 0;
+    for (size_t i = 0; i < list->count; ++i) {
+        const ww_fragment *fragment = &list->items[i];
+        size_t data_offset = fragment->item_offset + 8;
+        if (start_offset == fragment->item_offset) {
+            start_index = i;
+            start_skip = 0;
+            break;
+        }
+        if (start_offset >= data_offset &&
+            start_offset < data_offset + fragment->length) {
+            start_index = i;
+            start_skip = start_offset - data_offset;
+            break;
+        }
+        if (start_offset < fragment->item_offset) {
+            start_index = i;
+            start_skip = 0;
+            break;
+        }
+    }
+    if (start_index == SIZE_MAX) return WW_ERR_CORRUPT;
+
+    size_t total = 0;
+    for (size_t i = start_index; i < list->count; ++i) {
+        if (list->items[i].item_offset >= end_offset) break;
+        size_t length = list->items[i].length;
+        if (i == start_index) {
+            if (start_skip >= length) continue;
+            length -= start_skip;
+        }
+        total += length;
+    }
+    if (total == 0) return WW_ERR_CORRUPT;
+
+    uint8_t *buffer = malloc(total);
+    if (!buffer) return WW_ERR_OOM;
+
+    size_t written = 0;
+    for (size_t i = start_index; i < list->count; ++i) {
+        if (list->items[i].item_offset >= end_offset) break;
+        size_t skip = i == start_index ? start_skip : 0;
+        if (skip >= list->items[i].length) continue;
+        size_t length = list->items[i].length - skip;
+        memcpy(buffer + written, list->items[i].data + skip, length);
+        written += length;
+    }
+
+    if (written == 0) {
         free(buffer);
         return WW_ERR_CORRUPT;
     }
     *out = buffer;
-    *out_size = total;
+    *out_size = written;
     return WW_OK;
 }
 
@@ -732,52 +828,111 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
     if (meta->bits_allocated != 8 && meta->bits_allocated != 16) {
         return WW_ERR_UNSUPPORTED;
     }
-    if (meta->frames != 1) return WW_ERR_UNSUPPORTED;
     if (meta->bits_stored == 0 || meta->bits_stored > meta->bits_allocated) {
         return WW_ERR_CORRUPT;
     }
 
+    uint32_t frames = meta->frames ? meta->frames : 1;
     size_t bytes_per_sample = meta->bits_allocated / 8;
     if ((size_t)meta->width > SIZE_MAX / meta->height) return WW_ERR_CORRUPT;
     size_t pixel_count = (size_t)meta->width * meta->height;
-    if (pixel_count > SIZE_MAX / bytes_per_sample) return WW_ERR_CORRUPT;
+    if (pixel_count > SIZE_MAX / frames) return WW_ERR_CORRUPT;
+    size_t total_pixels = pixel_count * frames;
+    if (total_pixels > SIZE_MAX / bytes_per_sample) return WW_ERR_CORRUPT;
 
     if (dicom->encapsulated) {
         if (!dicom->is_rle) return WW_ERR_UNSUPPORTED;
 
-        uint8_t *fragments = NULL;
-        size_t fragment_size = 0;
-        ww_error error = collect_fragments(dicom, &fragments, &fragment_size);
+        ww_fragment_list fragments;
+        ww_error error = collect_fragments(dicom, &fragments);
         if (error != WW_OK) return error;
 
-        uint16_t *result = malloc(pixel_count * sizeof(uint16_t));
+        uint16_t *result = malloc(total_pixels * sizeof(uint16_t));
         if (!result) {
-            free(fragments);
+            fragment_list_free(&fragments);
             return WW_ERR_OOM;
         }
 
-        bool decoded = decode_rle_frame(
-            fragments, fragment_size, meta->bits_allocated, meta->bits_stored,
-            meta->pixel_representation, result, pixel_count);
-        free(fragments);
+        bool decoded = true;
+        if (frames == 1) {
+            uint8_t *frame = NULL;
+            size_t frame_size = 0;
+            error = build_frame_buffer(&fragments, fragments.first_item_offset,
+                                       fragments.end_offset, &frame,
+                                       &frame_size);
+            if (error != WW_OK) {
+                decoded = false;
+            } else {
+                decoded = decode_rle_frame(
+                    frame, frame_size, meta->bits_allocated,
+                    meta->bits_stored, meta->pixel_representation, result,
+                    pixel_count);
+                free(frame);
+            }
+        } else if (fragments.bot_count >= frames) {
+            for (uint32_t i = 0; i < frames && decoded; ++i) {
+                size_t start =
+                    fragments.first_item_offset + fragments.bot[i];
+                size_t end = i + 1 < frames
+                    ? fragments.first_item_offset + fragments.bot[i + 1]
+                    : fragments.end_offset;
+                uint8_t *frame = NULL;
+                size_t frame_size = 0;
+                error = build_frame_buffer(&fragments, start, end, &frame,
+                                           &frame_size);
+                if (error != WW_OK) {
+                    decoded = false;
+                    break;
+                }
+                decoded = decode_rle_frame(
+                    frame, frame_size, meta->bits_allocated,
+                    meta->bits_stored, meta->pixel_representation,
+                    result + (size_t)i * pixel_count, pixel_count);
+                free(frame);
+            }
+        } else if (fragments.count == frames) {
+            for (uint32_t i = 0; i < frames && decoded; ++i) {
+                size_t start = fragments.items[i].item_offset;
+                size_t end = i + 1 < fragments.count
+                    ? fragments.items[i + 1].item_offset
+                    : fragments.end_offset;
+                uint8_t *frame = NULL;
+                size_t frame_size = 0;
+                error = build_frame_buffer(&fragments, start, end, &frame,
+                                           &frame_size);
+                if (error != WW_OK) {
+                    decoded = false;
+                    break;
+                }
+                decoded = decode_rle_frame(
+                    frame, frame_size, meta->bits_allocated,
+                    meta->bits_stored, meta->pixel_representation,
+                    result + (size_t)i * pixel_count, pixel_count);
+                free(frame);
+            }
+        } else {
+            decoded = false;
+        }
+
+        fragment_list_free(&fragments);
         if (!decoded) {
             free(result);
             return WW_ERR_CORRUPT;
         }
 
         *pixels = result;
-        *count = pixel_count;
+        *count = total_pixels;
         *owned = 1;
         return WW_OK;
     }
 
-    size_t byte_count = pixel_count * bytes_per_sample;
+    size_t byte_count = total_pixels * bytes_per_sample;
     if (dicom->pixel_offset > dicom->size ||
         byte_count > dicom->size - dicom->pixel_offset) {
         return WW_ERR_CORRUPT;
     }
 
-    uint16_t *result = malloc(pixel_count * sizeof(uint16_t));
+    uint16_t *result = malloc(total_pixels * sizeof(uint16_t));
     if (!result) return WW_ERR_OOM;
 
     uint32_t effective_bits = meta->bits_stored;
@@ -788,7 +943,7 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
         : 0u;
     const uint8_t *data = dicom->buffer + dicom->pixel_offset;
 
-    for (size_t i = 0; i < pixel_count; ++i) {
+    for (size_t i = 0; i < total_pixels; ++i) {
         uint32_t raw = meta->bits_allocated == 16
             ? read_uint16(data + i * 2, dicom->big_endian)
             : data[i];
@@ -808,7 +963,7 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
     }
 
     *pixels = result;
-    *count = pixel_count;
+    *count = total_pixels;
     *owned = 1;
     return WW_OK;
 }

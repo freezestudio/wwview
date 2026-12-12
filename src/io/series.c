@@ -52,7 +52,7 @@ ww_error ww_dicom_load_image(const char *utf8_path, ww_image **out)
 
     image->width = meta.width;
     image->height = meta.height;
-    image->frames = 1;
+    image->frames = meta.frames ? meta.frames : 1;
     image->pixels = pixels;
     image->bits_stored = meta.bits_stored;
     image->sample_kind = meta.pixel_representation ? WW_SAMPLE_INT

@@ -352,8 +352,14 @@ void ww_overlay_draw(const ww_app_state *state)
     draw_line(renderer, 8.0f, y, line);
     y += step;
 
-    snprintf(line, sizeof(line), "%ux%u  %u-bit  zoom %.1f%%", image->width,
-             image->height, image->bits_stored, state->view.scale * 100.0);
+    char frame[32] = "";
+    if (image->frames > 1) {
+        snprintf(frame, sizeof(frame), "  frame %u/%u",
+                 state->frame_index + 1, image->frames);
+    }
+    snprintf(line, sizeof(line), "%ux%u  %u-bit%s  zoom %.1f%%", image->width,
+             image->height, image->bits_stored, frame,
+             state->view.scale * 100.0);
     draw_line(renderer, 8.0f, y, line);
     y += step;
 
@@ -395,6 +401,11 @@ void ww_overlay_draw(const ww_app_state *state)
     if (state->label_editing) {
         snprintf(line, sizeof(line), "label: %s_", state->label_edit_buffer);
         draw_line(renderer, 8.0f, y, line);
+        y += step;
+    }
+
+    if (state->loading) {
+        draw_line(renderer, 8.0f, y, "loading image...");
         y += step;
     }
 

@@ -21,6 +21,7 @@ typedef struct {
     char          *image_name;       /* 拥有，UTF-8 */
     char          *image_path;       /* 拥有，UTF-8 */
     ww_rect        rect;             /* 原图坐标 */
+    uint32_t       frame;            /* 帧索引，0 表示单帧 */
     ww_window      window;           /* 存储域窗值 */
     ww_window      window_modality;  /* 模态域窗值，便于跨设备复现 */
     ww_value_scale scale;

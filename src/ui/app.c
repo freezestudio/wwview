@@ -8,6 +8,21 @@
 #include "app.h"
 #include "nuklear_ui.h"
 
+struct ww_load_task {
+    char          *path;
+    ww_image      *image;
+    ww_error       error;
+    SDL_AtomicInt  done;
+};
+
+static int SDLCALL load_worker(void *data)
+{
+    ww_load_task *task = data;
+    task->error = ww_image_load(task->path, &task->image);
+    SDL_SetAtomicInt(&task->done, 1);
+    return 0;
+}
+
 typedef struct {
     char        **items;
     size_t        count;
@@ -28,6 +43,29 @@ static const char *base_name(const char *path)
 {
     const char *slash = strrchr(path, '/');
     return slash ? slash + 1 : path;
+}
+
+static size_t frame_pixel_count(const ww_image *image)
+{
+    return image ? (size_t)image->width * image->height : 0;
+}
+
+static const uint16_t *frame_pixels(const ww_image *image, uint32_t frame)
+{
+    if (!image || image->frames == 0) return NULL;
+    if (frame >= image->frames) frame = image->frames - 1;
+    return image->pixels + (size_t)frame * frame_pixel_count(image);
+}
+
+static void compute_frame_stats(ww_app_state *state)
+{
+    if (!state || !state->image || !state->histogram) return;
+    const uint16_t *pixels = frame_pixels(state->image, state->frame_index);
+    state->stats = ww_stats_compute(pixels, frame_pixel_count(state->image),
+                                    state->image->exclusion,
+                                    state->histogram);
+    ww_histogram_from_stats(state->histogram, state->stats,
+                            &state->histogram_view);
 }
 
 static char *directory_of(const char *path)
@@ -171,7 +209,8 @@ bool ww_app_apply_roi_window(ww_app_state *state)
     if (!state || !state->image || !state->roi_histogram) return false;
 
     ww_window window;
-    if (!ww_roi_compute_window(state->image->pixels, state->image->width,
+    const uint16_t *pixels = frame_pixels(state->image, state->frame_index);
+    if (!ww_roi_compute_window(pixels, state->image->width,
                                state->image->height, state->interaction.roi,
                                state->image->exclusion,
                                state->image->bits_stored,
@@ -200,6 +239,8 @@ void ww_app_clear_roi(ww_app_state *state)
 void ww_app_reset(ww_app_state *state)
 {
     if (!state || !state->image) return;
+    state->frame_index = 0;
+    compute_frame_stats(state);
     state->window_setting =
         ww_window_auto(state->stats, state->image->bits_stored);
     state->invert = false;
@@ -241,8 +282,8 @@ void ww_app_update_cursor(ww_app_state *state, float screen_x, float screen_y)
     uint32_t py = (uint32_t)image_y;
     state->cursor_image_x = image_x;
     state->cursor_image_y = image_y;
-    state->cursor_value =
-        state->image->pixels[(size_t)py * state->image->width + px];
+    const uint16_t *pixels = frame_pixels(state->image, state->frame_index);
+    state->cursor_value = pixels[(size_t)py * state->image->width + px];
     state->cursor_valid = true;
     state->dirty = true;
 }
@@ -252,6 +293,12 @@ void ww_app_update_title(ww_app_state *state)
     if (!state || !state->window) return;
 
     char title[1024];
+    if (state->loading && state->load_task) {
+        snprintf(title, sizeof(title), "wwview — loading %s...",
+                 base_name(state->load_task->path));
+        SDL_SetWindowTitle(state->window, title);
+        return;
+    }
     if (!state->image) {
         SDL_SetWindowTitle(state->window, "wwview");
         return;
@@ -261,10 +308,15 @@ void ww_app_update_title(ww_app_state *state)
                                         state->window_setting.level);
     double width = ww_scale_width_to_modality(&state->image->scale,
                                               state->window_setting.width);
-    snprintf(title, sizeof(title), "%s — %ux%u %u-bit — L %.1f W %.1f — %.0f%%",
+    char frame[32] = "";
+    if (state->image->frames > 1) {
+        snprintf(frame, sizeof(frame), " — frame %u/%u",
+                 state->frame_index + 1, state->image->frames);
+    }
+    snprintf(title, sizeof(title), "%s — %ux%u %u-bit%s — L %.1f W %.1f — %.0f%%",
              base_name(state->path ? state->path : "wwview"),
              state->image->width, state->image->height,
-             state->image->bits_stored, level, width,
+             state->image->bits_stored, frame, level, width,
              state->view.scale * 100.0);
     SDL_SetWindowTitle(state->window, title);
 }
@@ -283,9 +335,9 @@ void ww_app_render(ww_app_state *state)
                     (double)height);
     }
 
-    ww_error error = ww_cpu_renderer_draw(state->cpu_renderer, state->image,
-                                          state->lut, &state->view, width,
-                                          height);
+    ww_error error = ww_cpu_renderer_draw(
+        state->cpu_renderer, state->image, state->frame_index, state->lut,
+        &state->view, width, height);
     if (error != WW_OK) {
         fprintf(stderr, "render failed: %s\n", ww_error_string(error));
     }
@@ -307,21 +359,9 @@ static void update_file_index(ww_app_state *state, const char *path)
     }
 }
 
-bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
+static bool apply_loaded_image(ww_app_state *state, ww_image *image,
+                               const char *path, bool keep_state)
 {
-    if (!state || !path) return false;
-    if (keep_state && state->annotations.dirty) {
-        fprintf(stderr, "annotations have unsaved changes; Ctrl+S or discard before switching\n");
-        return false;
-    }
-
-    ww_image *image = NULL;
-    ww_error error = ww_image_load(path, &image);
-    if (error != WW_OK) {
-        fprintf(stderr, "failed to load %s: %s\n", path, ww_error_string(error));
-        return false;
-    }
-
     uint32_t *histogram = malloc(65536 * sizeof(uint32_t));
     uint32_t *roi_histogram = malloc(65536 * sizeof(uint32_t));
     char *new_path = duplicate_string(path);
@@ -329,7 +369,6 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
         free(histogram);
         free(roi_histogram);
         free(new_path);
-        ww_image_free(image);
         fprintf(stderr, "out of memory\n");
         return false;
     }
@@ -350,11 +389,8 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
     state->roi_histogram = roi_histogram;
     state->image = image;
     state->path = new_path;
-    state->stats = ww_stats_compute(image->pixels,
-                                    (size_t)image->width * image->height,
-                                    image->exclusion, state->histogram);
-    ww_histogram_from_stats(state->histogram, state->stats,
-                            &state->histogram_view);
+    state->frame_index = 0;
+    compute_frame_stats(state);
     state->cursor_valid = false;
 
     ww_error annotation_error =
@@ -423,13 +459,96 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
     ww_app_rebuild_lut(state);
     state->dirty = true;
 
-    printf("loaded %s: %ux%u, %u-bit, range %.0f..%.0f, p1=%.0f p99=%.0f, "
-           "L=%.1f W=%.1f\n",
+    printf("loaded %s: %ux%u, %u-bit, %u frame(s), range %.0f..%.0f, "
+           "p1=%.0f p99=%.0f, L=%.1f W=%.1f\n",
            path, image->width, image->height, image->bits_stored,
-           state->stats.min_value, state->stats.max_value, state->stats.p1,
-           state->stats.p99, state->window_setting.level,
+           image->frames, state->stats.min_value, state->stats.max_value,
+           state->stats.p1, state->stats.p99, state->window_setting.level,
            state->window_setting.width);
     return true;
+}
+
+bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
+{
+    if (!state || !path) return false;
+    if (keep_state && state->annotations.dirty) {
+        fprintf(stderr, "annotations have unsaved changes; Ctrl+S or discard before switching\n");
+        return false;
+    }
+    if (state->loading) {
+        fprintf(stderr, "image load already in progress\n");
+        return false;
+    }
+
+    ww_image *image = NULL;
+    ww_error error = ww_image_load(path, &image);
+    if (error != WW_OK) {
+        fprintf(stderr, "failed to load %s: %s\n", path, ww_error_string(error));
+        return false;
+    }
+
+    if (!apply_loaded_image(state, image, path, keep_state)) {
+        ww_image_free(image);
+        return false;
+    }
+    return true;
+}
+
+static bool start_async_load(ww_app_state *state, const char *path)
+{
+    if (!state || state->loading || !path) return false;
+
+    ww_load_task *task = calloc(1, sizeof(*task));
+    if (!task) return false;
+    task->path = duplicate_string(path);
+    if (!task->path) {
+        free(task);
+        return false;
+    }
+
+    SDL_Thread *thread =
+        SDL_CreateThread(load_worker, "wwview-load", task);
+    if (!thread) {
+        free(task->path);
+        free(task);
+        return false;
+    }
+
+    state->load_thread = thread;
+    state->load_task = task;
+    state->loading = true;
+    state->dirty = true;
+    printf("loading %s...\n", path);
+    return true;
+}
+
+void ww_app_poll_load(ww_app_state *state)
+{
+    if (!state || !state->loading || !state->load_task) return;
+    if (!SDL_GetAtomicInt(&state->load_task->done)) return;
+
+    SDL_WaitThread(state->load_thread, NULL);
+    state->load_thread = NULL;
+
+    ww_load_task *task = state->load_task;
+    state->load_task = NULL;
+    state->loading = false;
+
+    if (task->error != WW_OK) {
+        fprintf(stderr, "failed to load %s: %s\n", task->path,
+                ww_error_string(task->error));
+        ww_image_free(task->image);
+    } else if (state->annotations.dirty) {
+        fprintf(stderr,
+                "annotations changed during load; keeping current image\n");
+        ww_image_free(task->image);
+    } else if (!apply_loaded_image(state, task->image, task->path, true)) {
+        ww_image_free(task->image);
+    }
+
+    free(task->path);
+    free(task);
+    state->dirty = true;
 }
 
 static bool ensure_record_capacity(ww_app_state *state, size_t needed)
@@ -465,6 +584,7 @@ bool ww_app_record_roi(ww_app_state *state)
 
     ww_roi_record record = {0};
     record.rect = rect;
+    record.frame = state->frame_index;
     record.window = state->window_setting;
     record.scale = state->image->scale;
     record.window_modality.level =
@@ -577,6 +697,11 @@ bool ww_app_replay_record(ww_app_state *state, size_t index)
         if (!found) return false;
     }
 
+    if (record->frame < state->image->frames) {
+        state->frame_index = record->frame;
+        compute_frame_stats(state);
+    }
+
     state->interaction.roi = record->rect;
     state->interaction.roi_active = false;
     state->interaction.roi_done = true;
@@ -614,18 +739,55 @@ bool ww_app_replay_record(ww_app_state *state, size_t index)
     return true;
 }
 
+bool ww_app_switch_frame(ww_app_state *state, int delta)
+{
+    if (!state || !state->image || state->image->frames <= 1) return false;
+    int64_t count = (int64_t)state->image->frames;
+    int64_t index = ((int64_t)state->frame_index + delta) % count;
+    if (index < 0) index += count;
+    if ((uint32_t)index == state->frame_index) return false;
+
+    state->frame_index = (uint32_t)index;
+    compute_frame_stats(state);
+    state->interaction.roi_windowed = false;
+    state->cursor_valid = false;
+    state->dirty = true;
+    printf("frame %u/%u\n", state->frame_index + 1, state->image->frames);
+    return true;
+}
+
 bool ww_app_switch_image(ww_app_state *state, int delta)
 {
     if (!state || state->file_count == 0) return false;
+    if (state->loading) {
+        fprintf(stderr, "image load already in progress\n");
+        return false;
+    }
+    if (state->annotations.dirty) {
+        fprintf(stderr,
+                "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
+        return false;
+    }
+
     int64_t count = (int64_t)state->file_count;
     int64_t index = ((int64_t)state->file_index + delta) % count;
     if (index < 0) index += count;
     if ((size_t)index == state->file_index) return false;
-    return ww_app_open_path(state, state->files[index], true);
+    return start_async_load(state, state->files[index]);
 }
 
 static void free_state(ww_app_state *state)
 {
+    if (state->load_thread) {
+        SDL_WaitThread(state->load_thread, NULL);
+        state->load_thread = NULL;
+    }
+    if (state->load_task) {
+        free(state->load_task->path);
+        ww_image_free(state->load_task->image);
+        free(state->load_task);
+        state->load_task = NULL;
+    }
     free(state->histogram);
     free(state->roi_histogram);
     free(state->path);
@@ -759,6 +921,7 @@ int ww_app_run(const char *path)
         }
 
         ww_ui_input_end();
+        ww_app_poll_load(&state);
         if (ww_ui_build(&state)) state.dirty = true;
         if (state.dirty) ww_app_render(&state);
     }

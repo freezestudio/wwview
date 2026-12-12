@@ -30,6 +30,7 @@ int main(void)
     records[0].image_name = strdup("a.dcm");
     records[0].image_path = strdup("/data/a.dcm");
     records[0].rect = (ww_rect){ 12.0, 34.0, 56.0, 78.0 };
+    records[0].frame = 2;
     records[0].window = (ww_window){ 100.0, 200.0 };
     records[0].window_modality = (ww_window){ -1024.0, 400.0 };
     records[0].scale = (ww_value_scale){ 1.0, -1024.0, 32768.0, false };
@@ -54,6 +55,7 @@ int main(void)
           "strings preserved");
     check(near(loaded[0].rect.x, 12.0) && near(loaded[0].rect.height, 78.0),
           "rect preserved");
+    check(loaded[0].frame == 2, "frame preserved");
     check(near(loaded[0].window.level, 100.0) &&
               near(loaded[0].window_modality.width, 400.0),
           "window preserved");

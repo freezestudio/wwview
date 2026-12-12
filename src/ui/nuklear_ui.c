@@ -48,6 +48,15 @@ static const char *base_name(const char *path)
     return last ? last + 1 : path;
 }
 
+static bool ascii_text(const char *text)
+{
+    if (!text) return false;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p >= 0x80) return false;
+    }
+    return text[0] != 0;
+}
+
 static void window_to_render(float window_x, float window_y, float *render_x,
                              float *render_y)
 {
@@ -112,10 +121,10 @@ bool ww_ui_init(SDL_Window *window, SDL_Renderer *renderer)
     int window_height = 0;
     SDL_GetWindowSizeInPixels(window, &window_width, &window_height);
     panel_rect = (SDL_FRect){
-        (float)window_width - 280.0f - 12.0f,
+        (float)window_width - 300.0f - 12.0f,
         12.0f,
-        280.0f,
-        500.0f,
+        300.0f,
+        620.0f,
     };
     if (panel_rect.x < 8.0f) panel_rect.x = 8.0f;
     if (panel_rect.y + panel_rect.h > (float)window_height) {
@@ -244,8 +253,8 @@ bool ww_ui_build(ww_app_state *state)
     int width = 0;
     int height = 0;
     SDL_GetWindowSizeInPixels(ui_window, &width, &height);
-    const float panel_width = 280.0f;
-    float panel_height = 500.0f;
+    const float panel_width = 300.0f;
+    float panel_height = 620.0f;
     float x = (float)width - panel_width - 12.0f;
     if (x < 8.0f) x = 8.0f;
     float y = 12.0f;
@@ -259,8 +268,7 @@ bool ww_ui_build(ww_app_state *state)
     nk_clear(&ctx);
 
     if (nk_begin(&ctx, "wwview", nk_rect(x, y, panel_width, panel_height),
-                 NK_WINDOW_BORDER | NK_WINDOW_TITLE |
-                     NK_WINDOW_NO_SCROLLBAR)) {
+                 NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
         nk_layout_row_dynamic(&ctx, 20, 1);
         if (state->path) {
             nk_label(&ctx, base_name(state->path), NK_TEXT_LEFT);
@@ -376,12 +384,80 @@ bool ww_ui_build(ww_app_state *state)
                 ww_app_import_records(state);
                 changed = true;
             }
-            if (nk_button_label(&ctx, "Prev")) {
+            if (state->image->frames > 1) {
+                if (nk_button_label(&ctx, "Prev frame")) {
+                    ww_app_switch_frame(state, -1);
+                    changed = true;
+                }
+                if (nk_button_label(&ctx, "Next frame")) {
+                    ww_app_switch_frame(state, 1);
+                    changed = true;
+                }
+            }
+            if (nk_button_label(&ctx, "Prev image")) {
                 ww_app_switch_image(state, -1);
                 changed = true;
             }
-            if (nk_button_label(&ctx, "Next")) {
+            if (nk_button_label(&ctx, "Next image")) {
                 ww_app_switch_image(state, 1);
+                changed = true;
+            }
+
+            nk_layout_row_dynamic(&ctx, 120, 1);
+            if (nk_group_begin(&ctx, "ROI records", NK_WINDOW_BORDER)) {
+                nk_layout_row_dynamic(&ctx, 20, 1);
+                if (state->record_count == 0) {
+                    nk_label(&ctx, "no records", NK_TEXT_LEFT);
+                }
+                for (size_t i = 0; i < state->record_count; ++i) {
+                    const ww_roi_record *record = &state->records[i];
+                    snprintf(line, sizeof(line), "#%u f%u %.0fx%.0f L%.0f W%.0f",
+                             record->id, record->frame + 1, record->rect.width,
+                             record->rect.height,
+                             record->window_modality.level,
+                             record->window_modality.width);
+                    int active = 0;
+                    if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
+                        if (ww_app_replay_record(state, i)) changed = true;
+                    }
+                }
+                nk_group_end(&ctx);
+            }
+
+            nk_layout_row_dynamic(&ctx, 120, 1);
+            if (nk_group_begin(&ctx, "Annotations", NK_WINDOW_BORDER)) {
+                nk_layout_row_dynamic(&ctx, 20, 1);
+                if (state->annotations.count == 0) {
+                    nk_label(&ctx, "no annotations", NK_TEXT_LEFT);
+                }
+                for (uint32_t i = 0; i < state->annotations.count; ++i) {
+                    const ww_shape *shape = &state->annotations.shapes[i];
+                    snprintf(line, sizeof(line), "%u  %s%s", i + 1,
+                             ascii_text(shape->label) ? shape->label
+                                                      : "shape",
+                             shape->visible ? "" : "  [hidden]");
+                    int active = state->annotations.selected_index == (int32_t)i
+                        ? 1 : 0;
+                    if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
+                        ww_annotation_select(&state->annotations,
+                                             active ? (int32_t)i : -1);
+                        state->show_annotations = true;
+                        changed = true;
+                    }
+                }
+                nk_group_end(&ctx);
+            }
+
+            nk_layout_row_dynamic(&ctx, 24, 2);
+            if (nk_button_label(&ctx, "Hide/Show")) {
+                ww_annotation_toggle_visible(
+                    &state->annotations,
+                    state->annotations.selected_index);
+                changed = true;
+            }
+            if (nk_button_label(&ctx, "Delete annot.")) {
+                ww_annotation_delete(&state->annotations,
+                                     state->annotations.selected_index);
                 changed = true;
             }
 

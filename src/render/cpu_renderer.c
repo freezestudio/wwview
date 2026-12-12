@@ -50,24 +50,31 @@ static ww_error ensure_texture(ww_cpu_renderer *cpu, int width, int height)
 }
 
 ww_error ww_cpu_renderer_draw(ww_cpu_renderer *cpu, const ww_image *image,
+                              uint32_t frame_index,
                               const uint8_t lut[65536], const ww_view *view,
                               int viewport_width, int viewport_height)
 {
     if (!cpu || !image || !lut || !view) return WW_ERR_IO;
     if (viewport_width <= 0 || viewport_height <= 0) return WW_OK;
+    if (image->frames > 0 && frame_index >= image->frames) {
+        frame_index = image->frames - 1;
+    }
+    const uint16_t *frame_data =
+        image->pixels + (size_t)frame_index * image->width * image->height;
 
     ww_error error = ensure_texture(cpu, viewport_width, viewport_height);
     if (error != WW_OK) return error;
 
-    void *pixels = NULL;
+    void *texture_pixels = NULL;
     int pitch = 0;
-    if (!SDL_LockTexture(cpu->texture, NULL, &pixels, &pitch)) {
+    if (!SDL_LockTexture(cpu->texture, NULL, &texture_pixels, &pitch)) {
         return WW_ERR_IO;
     }
 
     const uint32_t background = 0xFF101010u;
     for (int y = 0; y < viewport_height; ++y) {
-        uint32_t *row = (uint32_t *)((uint8_t *)pixels + (size_t)y * pitch);
+        uint32_t *row =
+            (uint32_t *)((uint8_t *)texture_pixels + (size_t)y * pitch);
         for (int x = 0; x < viewport_width; ++x) {
             double image_x = 0.0;
             double image_y = 0.0;
@@ -83,7 +90,7 @@ ww_error ww_cpu_renderer_draw(ww_cpu_renderer *cpu, const ww_image *image,
 
             uint32_t px = (uint32_t)image_x;
             uint32_t py = (uint32_t)image_y;
-            uint16_t value = image->pixels[(size_t)py * image->width + px];
+            uint16_t value = frame_data[(size_t)py * image->width + px];
             uint8_t gray = lut[value];
             row[x] = 0xFF000000u | ((uint32_t)gray << 16) |
                      ((uint32_t)gray << 8) | gray;

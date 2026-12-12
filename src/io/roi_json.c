@@ -124,6 +124,7 @@ ww_error ww_roi_records_save(const char *path, const ww_roi_record *records,
         if (!object) continue;
 
         cJSON_AddNumberToObject(object, "id", (double)record->id);
+        cJSON_AddNumberToObject(object, "frame", (double)record->frame);
         cJSON_AddStringToObject(object, "image_name",
                                 record->image_name ? record->image_name : "");
         cJSON_AddStringToObject(object, "image_path",
@@ -197,6 +198,10 @@ static bool parse_record(const cJSON *object, ww_roi_record *record)
 
     double id = 0.0;
     if (json_number(object, "id", &id)) record->id = (uint32_t)id;
+    double frame = 0.0;
+    if (json_number(object, "frame", &frame) && frame >= 0.0) {
+        record->frame = (uint32_t)frame;
+    }
 
     const cJSON *name = cJSON_GetObjectItemCaseSensitive(object, "image_name");
     const cJSON *path = cJSON_GetObjectItemCaseSensitive(object, "image_path");

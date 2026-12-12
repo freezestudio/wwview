@@ -10,6 +10,8 @@
 
 #include "font.h"
 
+typedef struct ww_load_task ww_load_task;
+
 typedef struct ww_app_state {
     SDL_Window       *window;
     SDL_Renderer     *renderer;
@@ -17,6 +19,7 @@ typedef struct ww_app_state {
     ww_font          *font;
 
     ww_image         *image;
+    uint32_t          frame_index;
     ww_stats          stats;
     uint32_t         *histogram;
     uint32_t         *roi_histogram;
@@ -50,6 +53,10 @@ typedef struct ww_app_state {
     bool              label_editing;
     char              label_edit_buffer[128];
 
+    SDL_Thread       *load_thread;
+    ww_load_task     *load_task;
+    bool              loading;
+
     bool              running;
     bool              dirty;
     bool              fit_to_window;
@@ -79,8 +86,10 @@ bool ww_app_record_roi(ww_app_state *state);
 bool ww_app_replay_record(ww_app_state *state, size_t index);
 void ww_app_clear_records(ww_app_state *state);
 bool ww_app_switch_image(ww_app_state *state, int delta);
+bool ww_app_switch_frame(ww_app_state *state, int delta);
 bool ww_app_export_records(ww_app_state *state);
 bool ww_app_import_records(ww_app_state *state);
+void ww_app_poll_load(ww_app_state *state);
 void ww_app_render(ww_app_state *state);
 void ww_app_update_title(ww_app_state *state);
 void ww_app_update_cursor(ww_app_state *state, float screen_x, float screen_y);

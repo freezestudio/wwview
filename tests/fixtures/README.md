@@ -2,6 +2,12 @@
 
 本目录存放可公开的合成/脱敏夹具与生成说明；真实患者/工业影像**不入库**。
 
+## 已入库的最小夹具
+
+- `multiframe.dcm`：4×4、16 位、2 帧、未压缩 Implicit LE
+- `multiframe_rle.dcm`：同一数据的 RLE Lossless 版本
+- `test_dicom` 校验两帧像素值与 RLE 解码结果
+
 ## 目录约定
 
 - `tests/fixtures/`：输入样本，允许提交 `.dcm`、`.tif`、`.json`（`.gitignore` 已放行）。
