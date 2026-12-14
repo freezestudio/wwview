@@ -384,7 +384,7 @@ ww_annotation_hit ww_annotation_hit_test(const ww_annotations *annotations,
             }
         }
 
-        if (shape->type == WW_SHAPE_POINT) continue;
+        if (shape->type == WW_SHAPE_POINT || vertex_count <= 0) continue;
 
         int edge_count = shape->type == WW_SHAPE_LINE
             ? 1

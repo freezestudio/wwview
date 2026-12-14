@@ -541,11 +541,13 @@ static void retire_image(ww_app_state *state, char *path, ww_image *image)
         free(path);
         return;
     }
-    if (state->cache && path && ww_cache_put(state->cache, path, image)) {
-        free(path);
-        return;
+    if (state->cache && path) {
+        /* ww_cache_put 无论成功与否都接管 image 所有权（失败时已释放），
+         * 这里不能再次释放，否则缓存分配失败时会二次释放。 */
+        ww_cache_put(state->cache, path, image);
+    } else {
+        ww_image_free(image);
     }
-    ww_image_free(image);
     free(path);
 }
 
@@ -981,6 +983,7 @@ bool ww_app_record_roi(ww_app_state *state)
         return false;
     }
     ww_roi_record_release(&record);
+    state->dirty = true;
     printf("recorded ROI #%u: %.0fx%.0f at %.0f,%.0f, L=%.1f W=%.1f\n",
            state->records[state->record_count - 1].id, rect.width, rect.height,
            rect.x, rect.y, record.window.level, record.window.width);
@@ -995,6 +998,7 @@ void ww_app_clear_records(ww_app_state *state)
     state->record_count = 0;
     state->record_capacity = 0;
     state->next_record_id = 1;
+    state->dirty = true;
 }
 
 static char *record_file_path(const ww_app_state *state)
@@ -1046,6 +1050,7 @@ bool ww_app_import_records(ww_app_state *state)
         }
         printf("imported %zu/%zu ROI record(s) from %s\n", imported, count,
                path);
+        if (imported > 0) state->dirty = true;
     } else {
         fprintf(stderr, "import failed: %s\n", ww_error_string(error));
     }

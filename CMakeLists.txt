@@ -16,6 +16,12 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
+# 严格 C17（CMAKE_C_EXTENSIONS OFF）下 glibc 默认不暴露 fileno/fsync 等
+# POSIX 接口（labelme/ROI JSON 原子落盘需要它们）。
+if(NOT WIN32)
+    set(WW_POSIX_DEFINITIONS _POSIX_C_SOURCE=200809L)
+endif()
+
 if(WW_ENABLE_SANITIZERS)
     if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -56,6 +62,9 @@ add_library(wwcore STATIC
 )
 target_include_directories(wwcore PUBLIC include PRIVATE third_party/cjson)
 target_compile_definitions(wwcore PRIVATE CJSON_NESTING_LIMIT=64)
+if(WW_POSIX_DEFINITIONS)
+    target_compile_definitions(wwcore PRIVATE ${WW_POSIX_DEFINITIONS})
+endif()
 target_link_libraries(wwcore PUBLIC SDL3::SDL3 TIFF::TIFF)
 if(UNIX)
     target_link_libraries(wwcore PUBLIC m)
@@ -78,8 +87,14 @@ target_include_directories(wwview PRIVATE third_party/stb third_party/nuklear)
 target_link_libraries(wwview PRIVATE wwcore)
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(wwview PRIVATE -Wall -Wextra -Wpedantic)
-    set_source_files_properties(src/ui/nuklear_ui.c PROPERTIES
-        COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-null-pointer-subtraction")
+    # Nuklear 是第三方单头库，抑制其自身告警；GCC/Clang 的选项名不同。
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        set_source_files_properties(src/ui/nuklear_ui.c PROPERTIES
+            COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-maybe-uninitialized")
+    else()
+        set_source_files_properties(src/ui/nuklear_ui.c PROPERTIES
+            COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-null-pointer-subtraction")
+    endif()
 endif()
 
 install(TARGETS wwview
@@ -97,6 +112,10 @@ if(WW_BUILD_TESTS)
         target_link_libraries(test_${test_name} PRIVATE wwcore)
         target_compile_definitions(test_${test_name} PRIVATE
             WW_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+        if(WW_POSIX_DEFINITIONS)
+            target_compile_definitions(test_${test_name} PRIVATE
+                ${WW_POSIX_DEFINITIONS})
+        endif()
         if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
             target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Wpedantic)
         endif()
