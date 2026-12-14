@@ -6,12 +6,6 @@
 
 #include "app.h"
 
-static const char *base_name(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
 static void draw_line(SDL_Renderer *renderer, float x, float y,
                       const char *text)
 {
@@ -348,7 +342,9 @@ void ww_overlay_draw(const ww_app_state *state)
     draw_roi(renderer, state);
     draw_histogram(renderer, state);
 
-    snprintf(line, sizeof(line), "%s", base_name(state->path ? state->path : ""));
+    char display[512];
+    snprintf(line, sizeof(line), "%s",
+             ww_app_display_name(state, display, sizeof(display)));
     draw_line(renderer, 8.0f, y, line);
     y += step;
 
@@ -437,4 +433,7 @@ void ww_overlay_draw(const ww_app_state *state)
     y += step;
     draw_line(renderer, 8.0f, y,
               "1-6 presets  I invert  F fit  R rotate  H/V flip  Esc cancel/clear ROI");
+    y += step;
+    draw_line(renderer, 8.0f, y,
+              "Ctrl+O open image  Ctrl+Shift+O folder  drop file to open");
 }

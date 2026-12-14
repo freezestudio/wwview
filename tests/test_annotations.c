@@ -7,6 +7,10 @@
 
 #include <ww/annotations.h>
 
+#ifdef _MSC_VER
+#define strdup _strdup
+#endif
+
 static int g_failures;
 
 static void check(bool condition, const char *what)

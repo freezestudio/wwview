@@ -5,12 +5,27 @@
 
 #include <ww/loader.h>
 
+#include "../core/utf8_path.h"
+
+static TIFF *open_tiff(const char *utf8_path)
+{
+#ifdef _WIN32
+    wchar_t *wide_path = ww_utf8_to_wide(utf8_path);
+    if (!wide_path) return NULL;
+    TIFF *tiff = TIFFOpenW(wide_path, "r");
+    free(wide_path);
+    return tiff;
+#else
+    return TIFFOpen(utf8_path, "r");
+#endif
+}
+
 ww_error ww_tiff_load_image(const char *utf8_path, ww_image **out)
 {
     if (!utf8_path || !out) return WW_ERR_IO;
     *out = NULL;
 
-    TIFF *tiff = TIFFOpen(utf8_path, "r");
+    TIFF *tiff = open_tiff(utf8_path);
     if (!tiff) return WW_ERR_IO;
 
     uint32_t width = 0;

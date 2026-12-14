@@ -33,7 +33,35 @@ int main(void)
     check(near(pan_view.x, 30.0) && near(pan_view.y, 25.0),
           "pan offsets origin");
 
-    printf("3) screen <-> image roundtrip\n");
+    printf("3) zoom anchor and limits\n");
+    ww_view anchor = { .scale = 2.0, .x = 10.0, .y = 20.0 };
+    double before_x = 0.0;
+    double before_y = 0.0;
+    double after_x = 0.0;
+    double after_y = 0.0;
+    ww_view_screen_to_image(&anchor, 100, 200, 150.0, 160.0, &before_x,
+                            &before_y);
+    ww_view_zoom_at(&anchor, 150.0, 160.0, 1.7);
+    ww_view_screen_to_image(&anchor, 100, 200, 150.0, 160.0, &after_x,
+                            &after_y);
+    check(near(before_x, after_x) && near(before_y, after_y),
+          "zoom keeps point under cursor");
+
+    ww_view big = { .scale = 200.0, .x = 0.0, .y = 0.0 };
+    ww_view_zoom_at(&big, 100.0, 100.0, 1.0 / 1.1);
+    check(big.scale > 181.0 && big.scale < 182.0,
+          "zoom out from fit does not jump");
+    ww_view_zoom_at(&big, 100.0, 100.0, 1.1);
+    check(near(big.scale, 200.0), "zoom back to fit scale");
+
+    ww_view upper = { .scale = 500.0 };
+    ww_view_zoom_at(&upper, 0.0, 0.0, 2.0);
+    check(near(upper.scale, 512.0), "upper zoom limit");
+    ww_view lower = { .scale = 0.002 };
+    ww_view_zoom_at(&lower, 0.0, 0.0, 0.5);
+    check(near(lower.scale, 0.001), "lower zoom limit");
+
+    printf("4) screen <-> image roundtrip\n");
     ww_view view2 = { .scale = 1.5, .x = 20.0, .y = 30.0 };
     for (int rotation = 0; rotation < 4; ++rotation) {
         view2.rotation = rotation;

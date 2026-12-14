@@ -46,9 +46,19 @@ brew install sdl3 libtiff
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
+./build/wwview                       # 空状态启动，之后自行选图/选目录
+./build/wwview ~/datas               # 打开目录（递归收集图像）
 ./build/wwview ~/data/SRb1/20250630_144048.dcm
 ./build/wwview ~/data/1-views-2/0015-1.tif
 ```
+
+无参数启动时不会加载任何图像：
+
+- `Ctrl+O` 或面板 **Open image...**：原生文件对话框，默认定位到 `~/datas`（存在时）；
+- `Ctrl+Shift+O` 或面板 **Open folder...**：原生目录对话框，递归收集目录下所有 DICOM/TIFF；
+- 直接把文件或目录拖进窗口也可以打开；
+- 打开单张图像后会收集同目录图像，`[` / `]` 或 Prev/Next 切换；
+- Windows 路径统一按 UTF-8 处理，支持中文目录和文件名。
 
 构建选项：
 
@@ -70,6 +80,7 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构
 
 功能已支持：
 
+- **无图像启动 + 原生文件/目录浏览 + 拖放打开**，默认浏览 `~/datas`；
 - DICOM Part 10，Implicit/Explicit VR LE/BE，未压缩 8/16 位；
 - TIFF 8/16 位、大小端、条带读取（libtiff 处理压缩/字节序）；
 - 1%–99% 自动窗、6 个预设、存储域/模态值换算；

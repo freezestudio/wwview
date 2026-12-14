@@ -643,7 +643,7 @@ void   ww_view_image_to_screen(const ww_view *view,
 ```
 
 - `fit`：`scale = min(viewport_width/display_width, viewport_height/display_height)`，居中。
-- `zoom_at`：`scale` 限制 `[0.02, 32]`；`x = screen_x - (screen_x - x) * (new/old)`。
+- `zoom_at`：`scale` 限制 `[0.001, 512]`；若当前比例已因 `fit` 超出该范围，则临时以当前比例为边界，避免首次滚轮跳变；`x = screen_x - (screen_x - x) * (new/old)`。
 - `pan`：`x += dx; y += dy`。
 - 方向变换（与渲染/着色器一致）：
   - 显示 UV → 原图 UV：旋转 0/90/180/270，再水平/垂直翻转。

@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 
 #include "app.h"
+#include "file_dialog.h"
 
 #define NK_INCLUDE_FIXED_TYPES
 #define NK_INCLUDE_STANDARD_IO
@@ -36,17 +37,6 @@ static SDL_Renderer *ui_renderer;
 static SDL_Texture *font_texture;
 static SDL_FRect panel_rect;
 static bool initialized;
-
-static const char *base_name(const char *path)
-{
-    const char *slash = strchr(path, '/');
-    const char *last = NULL;
-    while (slash) {
-        last = slash;
-        slash = strchr(slash + 1, '/');
-    }
-    return last ? last + 1 : path;
-}
 
 static bool ascii_text(const char *text)
 {
@@ -271,9 +261,38 @@ bool ww_ui_build(ww_app_state *state)
                  NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
         nk_layout_row_dynamic(&ctx, 20, 1);
         if (state->path) {
-            nk_label(&ctx, base_name(state->path), NK_TEXT_LEFT);
+            char display[256];
+            nk_label(&ctx, ww_app_display_name(state, display, sizeof(display)),
+                     NK_TEXT_LEFT);
         } else {
             nk_label(&ctx, "no image", NK_TEXT_LEFT);
+        }
+
+        nk_layout_row_dynamic(&ctx, 24, 2);
+        if (ww_dialog_busy()) {
+            nk_label(&ctx, "file dialog open...", NK_TEXT_LEFT);
+        } else {
+            if (nk_button_label(&ctx, "Open image...")) {
+                if (ww_app_open_file_dialog(state)) changed = true;
+            }
+            if (nk_button_label(&ctx, "Open folder...")) {
+                if (ww_app_open_folder_dialog(state)) changed = true;
+            }
+        }
+
+        if (state->status[0]) {
+            nk_layout_row_dynamic(&ctx, 20, 1);
+            nk_label(&ctx, state->status, NK_TEXT_LEFT);
+        }
+
+        if (!state->image) {
+            nk_layout_row_dynamic(&ctx, 20, 1);
+            nk_label(&ctx, "No image loaded", NK_TEXT_LEFT);
+            nk_label(&ctx, "Open an image or folder, or drop a file here.",
+                     NK_TEXT_LEFT);
+            if (state->directory && ascii_text(state->directory)) {
+                nk_label(&ctx, state->directory, NK_TEXT_LEFT);
+            }
         }
 
         if (state->image) {
@@ -469,6 +488,7 @@ bool ww_ui_build(ww_app_state *state)
                      state->annotations.dirty ? " (dirty)" : "");
             nk_label(&ctx, line, NK_TEXT_LEFT);
         }
+
     }
     nk_end(&ctx);
     return changed;
@@ -523,10 +543,11 @@ void ww_ui_render(SDL_Renderer *renderer)
         for (int i = 0; i < vertex_count; ++i) {
             sdl_vertices[i].position.x = vertex_data[i].position[0];
             sdl_vertices[i].position.y = vertex_data[i].position[1];
-            sdl_vertices[i].color.r = vertex_data[i].color[0];
-            sdl_vertices[i].color.g = vertex_data[i].color[1];
-            sdl_vertices[i].color.b = vertex_data[i].color[2];
-            sdl_vertices[i].color.a = vertex_data[i].color[3];
+            /* Nuklear 顶点颜色是 0..255，SDL3 的 SDL_FColor 是 0..1。 */
+            sdl_vertices[i].color.r = vertex_data[i].color[0] / 255.0f;
+            sdl_vertices[i].color.g = vertex_data[i].color[1] / 255.0f;
+            sdl_vertices[i].color.b = vertex_data[i].color[2] / 255.0f;
+            sdl_vertices[i].color.a = vertex_data[i].color[3] / 255.0f;
             sdl_vertices[i].tex_coord.x = vertex_data[i].uv[0];
             sdl_vertices[i].tex_coord.y = vertex_data[i].uv[1];
         }

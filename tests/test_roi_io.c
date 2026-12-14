@@ -3,9 +3,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <ww/roi.h>
+
+#include "../src/core/utf8_path.h"
+
+#ifndef WW_TEST_TMP_DIR
+#define WW_TEST_TMP_DIR "."
+#endif
+
+#ifdef _MSC_VER
+#define strdup _strdup
+#endif
 
 static int g_failures;
 
@@ -15,7 +24,7 @@ static void check(bool condition, const char *what)
     if (!condition) ++g_failures;
 }
 
-static bool near(double a, double b)
+static bool close_to(double a, double b)
 {
     return fabs(a - b) <= 1e-9;
 }
@@ -23,7 +32,8 @@ static bool near(double a, double b)
 int main(void)
 {
     char path[256];
-    snprintf(path, sizeof(path), "/tmp/wwview_roi_%ld.json", (long)getpid());
+    /* 含中文的路径：验证 Windows 下 UTF-8 文件访问。 */
+    snprintf(path, sizeof(path), "%s/wwview_roi_测试.json", WW_TEST_TMP_DIR);
 
     ww_roi_record records[2] = {0};
     records[0].id = 1;
@@ -53,20 +63,20 @@ int main(void)
     check(loaded && !strcmp(loaded[0].image_name, "a.dcm") &&
               !strcmp(loaded[0].image_path, "/data/a.dcm"),
           "strings preserved");
-    check(near(loaded[0].rect.x, 12.0) && near(loaded[0].rect.height, 78.0),
+    check(close_to(loaded[0].rect.x, 12.0) && close_to(loaded[0].rect.height, 78.0),
           "rect preserved");
     check(loaded[0].frame == 2, "frame preserved");
-    check(near(loaded[0].window.level, 100.0) &&
-              near(loaded[0].window_modality.width, 400.0),
+    check(close_to(loaded[0].window.level, 100.0) &&
+              close_to(loaded[0].window_modality.width, 400.0),
           "window preserved");
-    check(near(loaded[0].scale.intercept, -1024.0) &&
-              near(loaded[0].scale.storage_offset, 32768.0),
+    check(close_to(loaded[0].scale.intercept, -1024.0) &&
+              close_to(loaded[0].scale.storage_offset, 32768.0),
           "scale preserved");
     check(!strcmp(loaded[0].modality_unit, "HU"), "unit preserved");
     ww_roi_records_release(loaded, count);
 
     printf("2) invalid version rejected\n");
-    FILE *file = fopen(path, "wb");
+    FILE *file = ww_fopen_utf8(path, "wb");
     if (file) {
         fputs("{\"version\":2,\"records\":[]}", file);
         fclose(file);
@@ -78,7 +88,7 @@ int main(void)
     ww_roi_records_release(loaded, count);
 
     printf("3) invalid record skipped\n");
-    file = fopen(path, "wb");
+    file = ww_fopen_utf8(path, "wb");
     if (file) {
         fputs("{\"version\":1,\"records\":["
               "{\"id\":1,\"image_name\":\"a\",\"image_path\":\"/a\","
@@ -96,7 +106,7 @@ int main(void)
           "one valid record loaded");
     ww_roi_records_release(loaded, count);
 
-    unlink(path);
+    ww_remove_utf8(path);
     for (size_t i = 0; i < 2; ++i) ww_roi_record_release(&records[i]);
 
     printf("\n%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL",

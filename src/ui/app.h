@@ -62,6 +62,7 @@ typedef struct ww_app_state {
     bool              running;
     bool              dirty;
     bool              fit_to_window;
+    char              status[192];
 
     bool              panning;
     float             pan_x;
@@ -84,6 +85,11 @@ bool ww_app_apply_roi_window(ww_app_state *state);
 void ww_app_clear_roi(ww_app_state *state);
 void ww_app_reset(ww_app_state *state);
 bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state);
+bool ww_app_open_image(ww_app_state *state, const char *path);
+bool ww_app_open_directory(ww_app_state *state, const char *path);
+bool ww_app_open_file_dialog(ww_app_state *state);
+bool ww_app_open_folder_dialog(ww_app_state *state);
+void ww_app_poll_dialog(ww_app_state *state);
 bool ww_app_record_roi(ww_app_state *state);
 bool ww_app_replay_record(ww_app_state *state, size_t index);
 void ww_app_clear_records(ww_app_state *state);
@@ -94,6 +100,9 @@ bool ww_app_import_records(ww_app_state *state);
 void ww_app_poll_load(ww_app_state *state);
 void ww_app_render(ww_app_state *state);
 void ww_app_update_title(ww_app_state *state);
+/* UI 字体只有 ASCII 时使用的显示名；非 ASCII 文件名回退为 image i/n。 */
+const char *ww_app_display_name(const ww_app_state *state, char *buffer,
+                                size_t size);
 void ww_app_update_cursor(ww_app_state *state, float screen_x, float screen_y);
 void ww_app_rebuild_font(ww_app_state *state);
 

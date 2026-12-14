@@ -3,9 +3,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <ww/annotations.h>
+
+#include "../src/core/utf8_path.h"
+
+#ifndef WW_TEST_TMP_DIR
+#define WW_TEST_TMP_DIR "."
+#endif
 
 static int g_failures;
 
@@ -17,7 +22,7 @@ static void check(bool condition, const char *what)
 
 static char *read_text(const char *path)
 {
-    FILE *file = fopen(path, "rb");
+    FILE *file = ww_fopen_utf8(path, "rb");
     if (!file) return NULL;
     fseek(file, 0, SEEK_END);
     long size = ftell(file);
@@ -37,8 +42,9 @@ int main(void)
 {
     char image_path[256];
     char json_path[300];
-    snprintf(image_path, sizeof(image_path), "/tmp/wwview_labelme_%ld.tif",
-             (long)getpid());
+    /* 含中文的路径：验证 Windows 下 UTF-8 文件访问。 */
+    snprintf(image_path, sizeof(image_path), "%s/wwview_labelme_测试.tif",
+             WW_TEST_TMP_DIR);
     snprintf(json_path, sizeof(json_path), "%s.json", image_path);
 
     const char *json =
@@ -55,7 +61,7 @@ int main(void)
         "]"
         "}";
 
-    FILE *file = fopen(json_path, "wb");
+    FILE *file = ww_fopen_utf8(json_path, "wb");
     if (!file) return 1;
     fputs(json, file);
     fclose(file);
@@ -97,8 +103,8 @@ int main(void)
     check(annotations.count == 1, "one shape remains");
 
     ww_annotations_free(&annotations);
-    unlink(json_path);
-    unlink(image_path);
+    ww_remove_utf8(json_path);
+    ww_remove_utf8(image_path);
 
     printf("\n%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL",
            g_failures);

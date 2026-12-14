@@ -446,8 +446,14 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             }
             break;
         case SDLK_O:
-            state->show_annotations = !state->show_annotations;
-            state->dirty = true;
+            if (control) {
+                bool opened = shift ? ww_app_open_folder_dialog(state)
+                                    : ww_app_open_file_dialog(state);
+                if (opened) state->dirty = true;
+            } else {
+                state->show_annotations = !state->show_annotations;
+                state->dirty = true;
+            }
             break;
         case SDLK_T:
             state->show_labels = !state->show_labels;
@@ -642,6 +648,19 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             state->dirty = true;
         }
         ww_app_update_cursor(state, render_x, render_y);
+        return true;
+    }
+
+    case SDL_EVENT_DROP_FILE: {
+        if (!event->drop.data || !event->drop.data[0]) return true;
+        SDL_PathInfo info;
+        if (SDL_GetPathInfo(event->drop.data, &info) &&
+            info.type == SDL_PATHTYPE_DIRECTORY) {
+            ww_app_open_directory(state, event->drop.data);
+        } else {
+            ww_app_open_image(state, event->drop.data);
+        }
+        state->dirty = true;
         return true;
     }
 

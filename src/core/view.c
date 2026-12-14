@@ -47,11 +47,21 @@ void ww_view_zoom_at(ww_view *view, double screen_x, double screen_y,
 {
     if (factor <= 0.0) return;
 
-    double old_scale = view->scale;
+    double old_scale = view->scale > 0.0 ? view->scale : 1.0;
+    double lower = 0.001;
+    double upper = 512.0;
+    /* fit 可能让当前比例越过限制（例如很小的图像被放大数百倍）。
+     * 此时把边界扩到当前比例，避免第一次滚轮就突然跳到边界。 */
+    if (old_scale < lower) lower = old_scale;
+    if (old_scale > upper) upper = old_scale;
+
     double new_scale = old_scale * factor;
-    if (new_scale < 0.02) new_scale = 0.02;
-    if (new_scale > 32.0) new_scale = 32.0;
-    if (new_scale == old_scale) return;
+    if (new_scale < lower) new_scale = lower;
+    if (new_scale > upper) new_scale = upper;
+    if (new_scale == old_scale) {
+        view->scale = old_scale;
+        return;
+    }
 
     double ratio = new_scale / old_scale;
     view->x = screen_x - (screen_x - view->x) * ratio;

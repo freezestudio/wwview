@@ -7,6 +7,7 @@
 #include "stb_truetype.h"
 
 #include "font.h"
+#include "../core/utf8_path.h"
 
 typedef struct {
     uint32_t codepoint;
@@ -36,7 +37,7 @@ struct ww_font {
 
 static unsigned char *read_file(const char *path, size_t *out_size)
 {
-    FILE *file = fopen(path, "rb");
+    FILE *file = ww_fopen_utf8(path, "rb");
     if (!file) return NULL;
     if (fseek(file, 0, SEEK_END) != 0) {
         fclose(file);

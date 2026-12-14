@@ -2,7 +2,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../core/utf8_path.h"
+
+#ifdef _WIN32
+#define ww_fileno _fileno
+#define ww_fsync  _commit
+#else
 #include <unistd.h>
+#define ww_fileno fileno
+#define ww_fsync  fsync
+#endif
 
 #include "cJSON.h"
 
@@ -23,7 +33,7 @@ static ww_error read_file(const char *path, char **out, size_t *out_size)
     *out = NULL;
     *out_size = 0;
 
-    FILE *file = fopen(path, "rb");
+    FILE *file = ww_fopen_utf8(path, "rb");
     if (!file) return WW_ERR_IO;
     if (fseek(file, 0, SEEK_END) != 0) {
         fclose(file);
@@ -60,7 +70,7 @@ static ww_error write_atomic(const char *path, const char *text)
     if (!temporary) return WW_ERR_OOM;
     snprintf(temporary, length + 5, "%s.tmp", path);
 
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = ww_fopen_utf8(temporary, "wb");
     if (!file) {
         free(temporary);
         return WW_ERR_IO;
@@ -69,18 +79,18 @@ static ww_error write_atomic(const char *path, const char *text)
     bool ok = fwrite(text, 1, strlen(text), file) == strlen(text);
     if (ok) ok = fflush(file) == 0;
     if (ok) {
-        int descriptor = fileno(file);
-        if (descriptor >= 0) ok = fsync(descriptor) == 0;
+        int descriptor = ww_fileno(file);
+        if (descriptor >= 0) ok = ww_fsync(descriptor) == 0;
     }
     if (fclose(file) != 0) ok = false;
 
     if (!ok) {
-        remove(temporary);
+        ww_remove_utf8(temporary);
         free(temporary);
         return WW_ERR_IO;
     }
-    if (rename(temporary, path) != 0) {
-        remove(temporary);
+    if (ww_rename_utf8(temporary, path) != 0) {
+        ww_remove_utf8(temporary);
         free(temporary);
         return WW_ERR_IO;
     }
@@ -90,7 +100,7 @@ static ww_error write_atomic(const char *path, const char *text)
 
 static bool file_exists(const char *path)
 {
-    FILE *file = fopen(path, "rb");
+    FILE *file = ww_fopen_utf8(path, "rb");
     if (!file) return false;
     fclose(file);
     return true;

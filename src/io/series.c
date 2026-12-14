@@ -5,6 +5,8 @@
 #include <ww/dicom.h>
 #include <ww/loader.h>
 
+#include "../core/utf8_path.h"
+
 static bool has_extension(const char *path, const char *extension)
 {
     const char *dot = strrchr(path, '.');
@@ -103,7 +105,7 @@ ww_error ww_image_load(const char *utf8_path, ww_image **out)
         return ww_tiff_load_image(utf8_path, out);
     }
 
-    FILE *file = fopen(utf8_path, "rb");
+    FILE *file = ww_fopen_utf8(utf8_path, "rb");
     if (!file) return WW_ERR_IO;
 
     uint8_t header[132] = {0};

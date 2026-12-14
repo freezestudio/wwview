@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 
 #include "app.h"
+#include "file_dialog.h"
 #include "nuklear_ui.h"
 #include "../core/cache.h"
 
@@ -40,9 +41,28 @@ static char *duplicate_string(const char *text)
     return copy;
 }
 
+static void set_status(ww_app_state *state, const char *text)
+{
+    if (!state) return;
+    snprintf(state->status, sizeof(state->status), "%s", text ? text : "");
+}
+
+/* 内部统一使用 '/'，避免 Windows 原生对话框返回的 '\' 影响文件名/目录解析。 */
+static char *normalize_path(const char *path)
+{
+    char *copy = duplicate_string(path);
+    if (!copy) return NULL;
+    for (char *p = copy; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    return copy;
+}
+
 static const char *base_name(const char *path)
 {
     const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
     return slash ? slash + 1 : path;
 }
 
@@ -72,6 +92,8 @@ static void compute_frame_stats(ww_app_state *state)
 static char *directory_of(const char *path)
 {
     const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
     if (!slash) return duplicate_string(".");
     if (slash == path) return duplicate_string("/");
     size_t length = (size_t)(slash - path);
@@ -79,6 +101,9 @@ static char *directory_of(const char *path)
     if (!directory) return NULL;
     memcpy(directory, path, length);
     directory[length] = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (directory[i] == '\\') directory[i] = '/';
+    }
     return directory;
 }
 
@@ -122,10 +147,14 @@ static SDL_EnumerationResult SDLCALL collect_image_callback(void *userdata,
 
     char path[4096];
     size_t length = strlen(dirname);
-    if (length > 0 && dirname[length - 1] == '/') {
+    if (length > 0 && (dirname[length - 1] == '/' ||
+                       dirname[length - 1] == '\\')) {
         snprintf(path, sizeof(path), "%s%s", dirname, fname);
     } else {
         snprintf(path, sizeof(path), "%s/%s", dirname, fname);
+    }
+    for (char *p = path; *p; ++p) {
+        if (*p == '\\') *p = '/';
     }
 
     if (!file_list_append(list, path)) return SDL_ENUM_FAILURE;
@@ -144,6 +173,78 @@ static bool collect_images(const char *directory, file_list *list)
         file_list_free(list);
         return false;
     }
+    if (list->count > 1) {
+        qsort(list->items, list->count, sizeof(char *), compare_paths);
+    }
+    return list->count > 0;
+}
+
+/* 目录浏览：递归收集图像，用户选择 ~/datas 这类根目录时也能直接打开。 */
+typedef struct {
+    file_list *files;
+    file_list *directories;
+} collect_tree_context;
+
+static SDL_EnumerationResult SDLCALL collect_tree_callback(void *userdata,
+                                                           const char *dirname,
+                                                           const char *fname)
+{
+    collect_tree_context *context = userdata;
+    if (fname[0] == '.') return SDL_ENUM_CONTINUE;
+
+    char path[4096];
+    size_t length = strlen(dirname);
+    if (length > 0 && (dirname[length - 1] == '/' ||
+                       dirname[length - 1] == '\\')) {
+        snprintf(path, sizeof(path), "%s%s", dirname, fname);
+    } else {
+        snprintf(path, sizeof(path), "%s/%s", dirname, fname);
+    }
+    for (char *p = path; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(path, &info)) return SDL_ENUM_CONTINUE;
+
+    if (info.type == SDL_PATHTYPE_DIRECTORY) {
+        if (!file_list_append(context->directories, path)) {
+            return SDL_ENUM_FAILURE;
+        }
+        return SDL_ENUM_CONTINUE;
+    }
+    if (info.type == SDL_PATHTYPE_FILE && is_image_name(fname)) {
+        if (!file_list_append(context->files, path)) return SDL_ENUM_FAILURE;
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+#define WW_COLLECT_MAX_FILES 20000
+#define WW_COLLECT_MAX_DEPTH 6
+
+static void collect_images_tree(const char *directory, file_list *files,
+                                int depth)
+{
+    if (depth > WW_COLLECT_MAX_DEPTH ||
+        files->count >= WW_COLLECT_MAX_FILES) {
+        return;
+    }
+
+    file_list directories = {0};
+    collect_tree_context context = { files, &directories };
+    SDL_EnumerateDirectory(directory, collect_tree_callback, &context);
+
+    for (size_t i = 0;
+         i < directories.count && files->count < WW_COLLECT_MAX_FILES; ++i) {
+        collect_images_tree(directories.items[i], files, depth + 1);
+    }
+    file_list_free(&directories);
+}
+
+static bool collect_images_recursive(const char *directory, file_list *list)
+{
+    *list = (file_list){0};
+    collect_images_tree(directory, list, 0);
     if (list->count > 1) {
         qsort(list->items, list->count, sizeof(char *), compare_paths);
     }
@@ -289,6 +390,40 @@ void ww_app_update_cursor(ww_app_state *state, float screen_x, float screen_y)
     state->dirty = true;
 }
 
+const char *ww_app_display_name(const ww_app_state *state, char *buffer,
+                                size_t size)
+{
+    if (!buffer || size == 0) return "";
+    if (!state || !state->path) {
+        snprintf(buffer, size, "no image");
+        return buffer;
+    }
+
+    const char *name = base_name(state->path);
+    bool ascii = true;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        if (*p >= 0x80) {
+            ascii = false;
+            break;
+        }
+    }
+
+    if (!ascii) {
+        if (state->file_count > 1) {
+            snprintf(buffer, size, "image %zu/%zu", state->file_index + 1,
+                     state->file_count);
+        } else {
+            snprintf(buffer, size, "image");
+        }
+    } else if (state->file_count > 1) {
+        snprintf(buffer, size, "%s  [%zu/%zu]", name, state->file_index + 1,
+                 state->file_count);
+    } else {
+        snprintf(buffer, size, "%s", name);
+    }
+    return buffer;
+}
+
 void ww_app_update_title(ww_app_state *state)
 {
     if (!state || !state->window) return;
@@ -301,7 +436,7 @@ void ww_app_update_title(ww_app_state *state)
         return;
     }
     if (!state->image) {
-        SDL_SetWindowTitle(state->window, "wwview");
+        SDL_SetWindowTitle(state->window, "wwview — no image (Ctrl+O to open)");
         return;
     }
 
@@ -314,6 +449,17 @@ void ww_app_update_title(ww_app_state *state)
         snprintf(frame, sizeof(frame), " — frame %u/%u",
                  state->frame_index + 1, state->image->frames);
     }
+    const char *name = base_name(state->path ? state->path : "wwview");
+    if (state->file_count > 1) {
+        snprintf(title, sizeof(title),
+                 "%s [%zu/%zu] — %ux%u %u-bit%s — L %.1f W %.1f — %.0f%%",
+                 name, state->file_index + 1, state->file_count,
+                 state->image->width, state->image->height,
+                 state->image->bits_stored, frame, level, width,
+                 state->view.scale * 100.0);
+        SDL_SetWindowTitle(state->window, title);
+        return;
+    }
     snprintf(title, sizeof(title), "%s — %ux%u %u-bit%s — L %.1f W %.1f — %.0f%%",
              base_name(state->path ? state->path : "wwview"),
              state->image->width, state->image->height,
@@ -322,28 +468,55 @@ void ww_app_update_title(ww_app_state *state)
     SDL_SetWindowTitle(state->window, title);
 }
 
+static void draw_centered_text(SDL_Renderer *renderer, int width, float y,
+                               const char *text)
+{
+    float text_width = (float)strlen(text) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+    float x = ((float)width - text_width) * 0.5f;
+    if (x < 8.0f) x = 8.0f;
+    SDL_RenderDebugText(renderer, x, y, text);
+}
+
 void ww_app_render(ww_app_state *state)
 {
-    if (!state || !state->window || !state->renderer || !state->image) return;
+    if (!state || !state->window || !state->renderer) return;
 
     int width = 0;
     int height = 0;
     SDL_GetWindowSizeInPixels(state->window, &width, &height);
 
-    if (state->fit_to_window) {
-        ww_view_fit(&state->view, (double)state->image->width,
-                    (double)state->image->height, (double)width,
-                    (double)height);
+    if (state->image) {
+        if (state->fit_to_window) {
+            ww_view_fit(&state->view, (double)state->image->width,
+                        (double)state->image->height, (double)width,
+                        (double)height);
+        }
+
+        ww_error error = ww_cpu_renderer_draw(
+            state->cpu_renderer, state->image, state->frame_index, state->lut,
+            &state->view, width, height);
+        if (error != WW_OK) {
+            fprintf(stderr, "render failed: %s\n", ww_error_string(error));
+        }
+        ww_overlay_draw(state);
+    } else {
+        /* 空状态：启动后尚未选择图像。 */
+        SDL_SetRenderDrawColor(state->renderer, 16, 16, 16, 255);
+        SDL_RenderClear(state->renderer);
+        SDL_SetRenderDrawColor(state->renderer, 255, 255, 255, 255);
+        draw_centered_text(state->renderer, width, (float)height * 0.42f,
+                           "No image loaded");
+        draw_centered_text(state->renderer, width, (float)height * 0.42f + 24.0f,
+                           "Ctrl+O open image   Ctrl+Shift+O open folder");
+        draw_centered_text(state->renderer, width, (float)height * 0.42f + 40.0f,
+                           "or drop a .dcm / .tif file here");
+        if (state->status[0]) {
+            SDL_SetRenderDrawColor(state->renderer, 255, 196, 96, 255);
+            draw_centered_text(state->renderer, width,
+                               (float)height * 0.42f + 72.0f, state->status);
+        }
     }
 
-    ww_error error = ww_cpu_renderer_draw(
-        state->cpu_renderer, state->image, state->frame_index, state->lut,
-        &state->view, width, height);
-    if (error != WW_OK) {
-        fprintf(stderr, "render failed: %s\n", ww_error_string(error));
-    }
-
-    ww_overlay_draw(state);
     ww_ui_render(state->renderer);
     SDL_RenderPresent(state->renderer);
     ww_app_update_title(state);
@@ -486,6 +659,7 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
     ww_app_rebuild_lut(state);
     state->dirty = true;
 
+    set_status(state, "");
     printf("loaded %s: %ux%u, %u-bit, %u frame(s), range %.0f..%.0f, "
            "p1=%.0f p99=%.0f, L=%.1f W=%.1f\n",
            path, image->width, image->height, image->bits_stored,
@@ -495,15 +669,19 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
     return true;
 }
 
-bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
+static bool open_path_impl(ww_app_state *state, const char *path,
+                           bool keep_state)
 {
-    if (!state || !path) return false;
-    if (keep_state && state->annotations.dirty) {
+    if (state->image && state->annotations.dirty) {
+        set_status(state, "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
         fprintf(stderr, "annotations have unsaved changes; Ctrl+S or discard before switching\n");
+        state->dirty = true;
         return false;
     }
     if (state->loading) {
+        set_status(state, "Image load already in progress");
         fprintf(stderr, "image load already in progress\n");
+        state->dirty = true;
         return false;
     }
 
@@ -512,17 +690,176 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
     if (!image) {
         error = ww_image_load(path, &image);
         if (error != WW_OK) {
+            set_status(state, ww_error_string(error));
             fprintf(stderr, "failed to load %s: %s\n", path,
                     ww_error_string(error));
+            state->dirty = true;
             return false;
         }
     }
 
     if (!apply_loaded_image(state, image, path, keep_state)) {
         ww_image_free(image);
+        set_status(state, "Could not apply the loaded image");
+        state->dirty = true;
         return false;
     }
     return true;
+}
+
+bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
+{
+    if (!state || !path) return false;
+    char *normalized = normalize_path(path);
+    if (!normalized) {
+        set_status(state, "Out of memory");
+        return false;
+    }
+    bool opened = open_path_impl(state, normalized, keep_state);
+    free(normalized);
+    return opened;
+}
+
+/* 打开单张图像，并把同目录图像加入切换列表（Prev/Next）。 */
+bool ww_app_open_image(ww_app_state *state, const char *path)
+{
+    if (!state || !path) return false;
+
+    char *normalized = normalize_path(path);
+    if (!normalized) {
+        set_status(state, "Out of memory");
+        return false;
+    }
+    char *directory = directory_of(normalized);
+    if (!directory) {
+        free(normalized);
+        set_status(state, "Out of memory");
+        return false;
+    }
+
+    file_list list;
+    bool has_list = collect_images(directory, &list);
+
+    if (!open_path_impl(state, normalized, false)) {
+        free(normalized);
+        free(directory);
+        if (has_list) file_list_free(&list);
+        return false;
+    }
+    free(normalized);
+
+    for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
+    free(state->files);
+    free(state->directory);
+    state->files = has_list ? list.items : NULL;
+    state->file_count = has_list ? list.count : 0;
+    state->directory = directory;
+    if (has_list) update_file_index(state, state->path);
+    return true;
+}
+
+static bool open_directory_impl(ww_app_state *state, const char *path)
+{
+    if (state->image && state->annotations.dirty) {
+        set_status(state, "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
+        state->dirty = true;
+        return false;
+    }
+    if (state->loading) {
+        set_status(state, "Image load already in progress");
+        state->dirty = true;
+        return false;
+    }
+
+    file_list list;
+    if (!collect_images_recursive(path, &list)) {
+        set_status(state, "No DICOM/TIFF images found in the selected folder");
+        fprintf(stderr, "no DICOM/TIFF found in %s\n", path);
+        state->dirty = true;
+        return false;
+    }
+
+    char *directory = duplicate_string(path);
+    char *first = duplicate_string(list.items[0]);
+    if (!directory || !first) {
+        free(directory);
+        free(first);
+        file_list_free(&list);
+        set_status(state, "Out of memory");
+        state->dirty = true;
+        return false;
+    }
+
+    bool opened = ww_app_open_path(state, first, false);
+    free(first);
+    if (!opened) {
+        free(directory);
+        file_list_free(&list);
+        return false;
+    }
+
+    for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
+    free(state->files);
+    free(state->directory);
+    state->files = list.items;
+    state->file_count = list.count;
+    state->directory = directory;
+    update_file_index(state, state->path);
+
+    char message[96];
+    snprintf(message, sizeof(message), "Opened %zu image(s) from folder",
+             state->file_count);
+    set_status(state, message);
+    state->dirty = true;
+    return true;
+}
+
+bool ww_app_open_directory(ww_app_state *state, const char *path)
+{
+    if (!state || !path) return false;
+    char *normalized = normalize_path(path);
+    if (!normalized) {
+        set_status(state, "Out of memory");
+        return false;
+    }
+    bool opened = open_directory_impl(state, normalized);
+    free(normalized);
+    return opened;
+}
+
+bool ww_app_open_file_dialog(ww_app_state *state)
+{
+    if (!state || !state->window) return false;
+    return ww_dialog_open_file(state->window, state->directory);
+}
+
+bool ww_app_open_folder_dialog(ww_app_state *state)
+{
+    if (!state || !state->window) return false;
+    return ww_dialog_open_folder(state->window, state->directory);
+}
+
+void ww_app_poll_dialog(ww_app_state *state)
+{
+    if (!state) return;
+
+    ww_dialog_kind kind = WW_DIALOG_NONE;
+    char *path = NULL;
+    if (!ww_dialog_poll(&kind, &path)) return;
+
+    if (!path) {
+        set_status(state, "Selection canceled");
+        state->dirty = true;
+        return;
+    }
+
+    if (kind == WW_DIALOG_OPEN_FILE) {
+        ww_app_open_image(state, path);
+    } else if (kind == WW_DIALOG_OPEN_FOLDER) {
+        ww_app_open_directory(state, path);
+    }
+    free(path);
+    state->dirty = true;
 }
 
 static bool start_async_load(ww_app_state *state, const char *path)
@@ -854,19 +1191,28 @@ static void free_state(ww_app_state *state)
     state->cache = NULL;
 }
 
+/* 启动时的浏览起点：优先 ~/datas，其次用户主目录。 */
+static char *default_browse_directory(void)
+{
+    const char *home = SDL_GetUserFolder(SDL_FOLDER_HOME);
+    if (!home) return duplicate_string(".");
+
+    size_t length = strlen(home);
+    char *candidate = malloc(length + 7);
+    if (!candidate) return duplicate_string(home);
+    snprintf(candidate, length + 7, "%s/datas", home);
+
+    SDL_PathInfo info;
+    if (SDL_GetPathInfo(candidate, &info) &&
+        info.type == SDL_PATHTYPE_DIRECTORY) {
+        return candidate;
+    }
+    free(candidate);
+    return duplicate_string(home);
+}
+
 int ww_app_run(const char *path)
 {
-    char default_path[4096];
-    if (!path) {
-        const char *home = getenv("HOME");
-        if (!home) {
-            fprintf(stderr, "usage: wwview <file|dir>\n");
-            return 2;
-        }
-        snprintf(default_path, sizeof(default_path), "%s/data", home);
-        path = default_path;
-    }
-
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -911,48 +1257,28 @@ int ww_app_run(const char *path)
         return 1;
     }
 
-    SDL_PathInfo info;
-    bool is_directory = SDL_GetPathInfo(path, &info) &&
-                        info.type == SDL_PATHTYPE_DIRECTORY;
-    const char *load_path = path;
+    /* 没有参数时保持空状态启动；有参数时仍支持文件或目录。 */
+    state.directory = default_browse_directory();
 
-    if (is_directory) {
-        state.directory = duplicate_string(path);
-        file_list list;
-        if (!collect_images(path, &list)) {
-            fprintf(stderr, "no DICOM/TIFF found in %s\n", path);
-            free_state(&state);
-            ww_cpu_renderer_destroy(state.cpu_renderer);
-            SDL_DestroyRenderer(renderer);
-            SDL_DestroyWindow(window);
-            SDL_Quit();
-            return 1;
-        }
-        state.files = list.items;
-        state.file_count = list.count;
-        state.file_index = 0;
-        load_path = state.files[0];
-    } else {
-        state.directory = directory_of(path);
-        file_list list;
-        if (state.directory && collect_images(state.directory, &list)) {
-            state.files = list.items;
-            state.file_count = list.count;
-            update_file_index(&state, path);
+    if (path) {
+        SDL_PathInfo info;
+        if (SDL_GetPathInfo(path, &info)) {
+            if (info.type == SDL_PATHTYPE_DIRECTORY) {
+                ww_app_open_directory(&state, path);
+            } else {
+                ww_app_open_image(&state, path);
+            }
+        } else {
+            set_status(&state, "File not found");
+            fprintf(stderr, "file not found: %s\n", path);
         }
     }
 
-    if (!ww_app_open_path(&state, load_path, false)) {
-        free_state(&state);
-        ww_cpu_renderer_destroy(state.cpu_renderer);
-        SDL_DestroyRenderer(renderer);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
-    }
+    state.dirty = true;
+    ww_app_render(&state);
 
-    ww_app_update_title(&state);
-
+    /* 第一帧渲染时 UI 尚未 build，确保随后至少再渲染一次。 */
+    bool needs_render = true;
     while (state.running) {
         ww_ui_input_begin();
 
@@ -966,10 +1292,15 @@ int ww_app_run(const char *path)
 
         ww_ui_input_end();
         ww_app_poll_load(&state);
+        ww_app_poll_dialog(&state);
         if (ww_ui_build(&state)) state.dirty = true;
-        if (state.dirty) ww_app_render(&state);
+        if (state.dirty || needs_render) {
+            ww_app_render(&state);
+            needs_render = false;
+        }
     }
 
+    ww_dialog_shutdown();
     ww_ui_shutdown();
     free_state(&state);
     ww_cpu_renderer_destroy(state.cpu_renderer);

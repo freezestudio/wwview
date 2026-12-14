@@ -7,6 +7,8 @@
 #include <ww/dicom.h>
 #include <ww/image.h>
 
+#include "../core/utf8_path.h"
+
 struct ww_dicom {
     uint8_t       *buffer;
     size_t         size;
@@ -449,7 +451,7 @@ ww_error ww_dicom_open(const char *utf8_path, ww_dicom **out)
     if (!utf8_path || !out) return WW_ERR_IO;
     *out = NULL;
 
-    FILE *file = fopen(utf8_path, "rb");
+    FILE *file = ww_fopen_utf8(utf8_path, "rb");
     if (!file) return WW_ERR_IO;
 
     if (fseek(file, 0, SEEK_END) != 0) {
