@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 
 #include "app.h"
 #include "file_dialog.h"
+#include "font.h"
 
 #define NK_INCLUDE_FIXED_TYPES
 #define NK_INCLUDE_STANDARD_IO
@@ -27,6 +29,21 @@ struct nk_sdl_vertex {
     nk_byte color[4];
 };
 
+enum {
+    WW_UI_FONT_HEIGHT = 15,
+    WW_UI_PANEL_CONTROL = 0,
+    WW_UI_PANEL_IMAGES,
+    WW_UI_PANEL_HISTOGRAM,
+    WW_UI_PANEL_COUNT
+};
+
+typedef struct {
+    SDL_FRect rect;
+    float     saved_x;
+    float     saved_y;
+    bool      placed;
+} ww_ui_panel;
+
 static struct nk_context ctx;
 static struct nk_font_atlas atlas;
 static struct nk_font *default_font;
@@ -35,16 +52,32 @@ static struct nk_draw_null_texture null_texture;
 static SDL_Window *ui_window;
 static SDL_Renderer *ui_renderer;
 static SDL_Texture *font_texture;
-static SDL_FRect panel_rect;
 static bool initialized;
 
-static bool ascii_text(const char *text)
+static float ui_scale = 1.0f;
+static float layout_scale = 1.0f;
+static ww_ui_panel panels[WW_UI_PANEL_COUNT];
+static int dragged_panel = -1;
+static float drag_offset_x;
+static float drag_offset_y;
+static bool layout_dirty;
+
+/* 合并到 Nuklear 字体图集里的 CJK 码点区间（静态，供 atlas 配置引用）。 */
+static nk_rune *font_cjk_ranges;
+static uint32_t font_text_revision;
+static bool font_rebuild_pending = true;
+
+/* 图像列表：当前项变化时滚动到可见位置。 */
+static size_t images_seen_index = (size_t)-1;
+static uint32_t images_seen_revision;
+
+static float window_display_scale(SDL_Window *window)
 {
-    if (!text) return false;
-    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-        if (*p >= 0x80) return false;
-    }
-    return text[0] != 0;
+    float scale = SDL_GetWindowDisplayScale(window);
+    if (!(scale > 0.0f)) scale = SDL_GetWindowPixelDensity(window);
+    if (!(scale > 0.0f)) scale = 1.0f;
+    if (scale < 1.0f) scale = 1.0f;
+    return scale;
 }
 
 static void window_to_render(float window_x, float window_y, float *render_x,
@@ -63,77 +96,474 @@ static void window_to_render(float window_x, float window_y, float *render_x,
     }
 }
 
-bool ww_ui_init(SDL_Window *window, SDL_Renderer *renderer)
+static bool point_in_rect(const SDL_FRect *rect, float x, float y)
 {
-    if (initialized) return true;
-    ui_window = window;
-    ui_renderer = renderer;
+    return x >= rect->x && y >= rect->y && x <= rect->x + rect->w &&
+           y <= rect->y + rect->h;
+}
 
-    if (!nk_init_default(&ctx, NULL)) return false;
-    nk_buffer_init_default(&commands);
+static float label_row_height(void)
+{
+    return ctx.style.font->height + 4.0f * ui_scale;
+}
 
-    nk_font_atlas_init_default(&atlas);
-    nk_font_atlas_begin(&atlas);
-    default_font = nk_font_atlas_add_default(&atlas, 13.0f, NULL);
-    if (!default_font) {
-        nk_font_atlas_clear(&atlas);
-        nk_buffer_free(&commands);
-        nk_free(&ctx);
+static float button_row_height(void)
+{
+    return ctx.style.font->height + 12.0f * ui_scale;
+}
+
+static bool ascii_text(const char *text)
+{
+    if (!text) return false;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p >= 0x80) return false;
+    }
+    return text[0] != 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Nuklear 字体图集（ASCII + 当前图像/标注实际用到的 CJK 码点）        */
+/* ------------------------------------------------------------------ */
+
+static uint32_t decode_utf8(const char **cursor)
+{
+    const unsigned char *p = (const unsigned char *)*cursor;
+    if (*p == 0) return 0;
+    uint32_t codepoint = 0;
+    int extra = 0;
+    if (*p < 0x80) {
+        codepoint = *p;
+    } else if ((*p & 0xE0) == 0xC0) {
+        codepoint = *p & 0x1F;
+        extra = 1;
+    } else if ((*p & 0xF0) == 0xE0) {
+        codepoint = *p & 0x0F;
+        extra = 2;
+    } else if ((*p & 0xF8) == 0xF0) {
+        codepoint = *p & 0x07;
+        extra = 3;
+    } else {
+        *cursor = (const char *)(p + 1);
+        return 0xFFFD;
+    }
+    ++p;
+    for (int i = 0; i < extra; ++i) {
+        if ((*p & 0xC0) != 0x80) {
+            *cursor = (const char *)p;
+            return 0xFFFD;
+        }
+        codepoint = (codepoint << 6) | (*p & 0x3F);
+        ++p;
+    }
+    *cursor = (const char *)p;
+    return codepoint;
+}
+
+typedef struct {
+    uint32_t *items;
+    size_t    count;
+    size_t    capacity;
+} codepoint_list;
+
+static bool codepoint_append(codepoint_list *list, uint32_t codepoint)
+{
+    if (codepoint < 0x80 || codepoint == 0xFFFD) return true;
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity ? list->capacity * 2 : 64;
+        uint32_t *items = realloc(list->items, capacity * sizeof(uint32_t));
+        if (!items) return false;
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = codepoint;
+    return true;
+}
+
+static bool collect_text_codepoints(codepoint_list *list, const char *text)
+{
+    if (!text) return true;
+    while (*text) {
+        uint32_t codepoint = decode_utf8(&text);
+        if (codepoint == 0) break;
+        if (!codepoint_append(list, codepoint)) return false;
+    }
+    return true;
+}
+
+static int compare_codepoints(const void *left, const void *right)
+{
+    uint32_t a = *(const uint32_t *)left;
+    uint32_t b = *(const uint32_t *)right;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+static nk_rune *make_cjk_ranges(const uint32_t *codepoints, size_t count)
+{
+    if (count == 0) return NULL;
+    nk_rune *ranges = malloc((2 * count + 2) * sizeof(nk_rune));
+    if (!ranges) return NULL;
+    size_t used = 0;
+    for (size_t i = 0; i < count;) {
+        uint32_t start = codepoints[i];
+        uint32_t end = start;
+        while (i + 1 < count && codepoints[i + 1] == end + 1) {
+            ++i;
+            end = codepoints[i];
+        }
+        ranges[used++] = (nk_rune)start;
+        ranges[used++] = (nk_rune)end;
+        ++i;
+    }
+    ranges[used++] = 0;
+    ranges[used++] = 0;
+    return ranges;
+}
+
+static void apply_style_scale(void)
+{
+    float scale = ui_scale;
+    ctx.style.window.padding = nk_vec2(8.0f * scale, 8.0f * scale);
+    ctx.style.window.spacing = nk_vec2(4.0f * scale, 4.0f * scale);
+    ctx.style.window.scrollbar_size = nk_vec2(10.0f * scale, 10.0f * scale);
+    ctx.style.window.header.padding = nk_vec2(8.0f * scale, 4.0f * scale);
+    ctx.style.window.header.label_padding = nk_vec2(2.0f * scale, 2.0f * scale);
+    ctx.style.window.header.spacing = nk_vec2(4.0f * scale, 4.0f * scale);
+    ctx.style.window.group_padding = nk_vec2(4.0f * scale, 4.0f * scale);
+    ctx.style.window.min_row_height_padding = 2.0f * scale;
+    ctx.style.window.rounding = 3.0f * scale;
+
+    ctx.style.button.padding = nk_vec2(6.0f * scale, 3.0f * scale);
+    ctx.style.button.rounding = 2.0f * scale;
+    ctx.style.checkbox.padding = nk_vec2(4.0f * scale, 4.0f * scale);
+    ctx.style.checkbox.spacing = 4.0f * scale;
+    ctx.style.slider.padding = nk_vec2(2.0f * scale, 2.0f * scale);
+    ctx.style.slider.bar_height = 4.0f * scale;
+    ctx.style.slider.cursor_size = nk_vec2(14.0f * scale, 14.0f * scale);
+    ctx.style.selectable.padding = nk_vec2(4.0f * scale, 2.0f * scale);
+    ctx.style.selectable.rounding = 2.0f * scale;
+    ctx.style.scrollv.padding = nk_vec2(1.0f * scale, 1.0f * scale);
+    ctx.style.scrollh.padding = nk_vec2(1.0f * scale, 1.0f * scale);
+    ctx.style.text.padding = nk_vec2(2.0f * scale, 2.0f * scale);
+}
+
+/* 在独立图集里完成烘焙，成功后再替换旧图集；失败时保留旧字体。 */
+static bool rebuild_ui_fonts(const ww_app_state *state, float scale)
+{
+    codepoint_list codepoints = {0};
+    if (state) {
+        for (size_t i = 0; i < state->file_count; ++i) {
+            if (!collect_text_codepoints(&codepoints,
+                                         ww_app_file_label(state, i))) {
+                free(codepoints.items);
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < state->annotations.count; ++i) {
+            if (!collect_text_codepoints(
+                    &codepoints, state->annotations.shapes[i].label)) {
+                free(codepoints.items);
+                return false;
+            }
+        }
+        char display[512];
+        ww_app_display_name(state, display, sizeof(display));
+        if (!collect_text_codepoints(&codepoints, display)) {
+            free(codepoints.items);
+            return false;
+        }
+    }
+
+    if (codepoints.count > 1) {
+        qsort(codepoints.items, codepoints.count, sizeof(uint32_t),
+              compare_codepoints);
+    }
+    size_t unique = 0;
+    for (size_t i = 0; i < codepoints.count; ++i) {
+        if (unique == 0 || codepoints.items[i] != codepoints.items[unique - 1]) {
+            codepoints.items[unique++] = codepoints.items[i];
+        }
+    }
+    nk_rune *ranges = make_cjk_ranges(codepoints.items, unique);
+
+    float size = (float)WW_UI_FONT_HEIGHT * scale;
+    struct nk_font_atlas next = {0};
+    nk_font_atlas_init_default(&next);
+    nk_font_atlas_begin(&next);
+    struct nk_font *next_font = nk_font_atlas_add_default(&next, size, NULL);
+    if (!next_font) {
+        nk_font_atlas_clear(&next);
+        free(ranges);
+        free(codepoints.items);
         return false;
+    }
+
+    if (unique > 0 && ranges) {
+        const char *path = ww_font_default_path();
+        if (path) {
+            struct nk_font_config config = nk_font_config(size);
+            config.merge_mode = 1;
+            config.range = ranges;
+            config.oversample_h = 1;
+            config.oversample_v = 1;
+            config.pixel_snap = 1;
+            int font_count = next.font_num;
+            /* merge_mode 时 nk_font_atlas_add_from_file 成功也返回 NULL，
+             * 用 font_num 是否增加判断是否真正加载了系统字体。 */
+            (void)nk_font_atlas_add_from_file(&next, path, size, &config);
+            if (next.font_num == font_count) {
+                fprintf(stderr,
+                        "wwview: could not load CJK font for the UI: %s\n",
+                        path);
+            }
+        }
     }
 
     int width = 0;
     int height = 0;
     const void *image =
-        nk_font_atlas_bake(&atlas, &width, &height, NK_FONT_ATLAS_RGBA32);
-    if (!image) {
-        nk_font_atlas_clear(&atlas);
-        nk_buffer_free(&commands);
-        nk_free(&ctx);
+        nk_font_atlas_bake(&next, &width, &height, NK_FONT_ATLAS_RGBA32);
+    if (!image || width <= 0 || height <= 0) {
+        nk_font_atlas_clear(&next);
+        free(ranges);
+        free(codepoints.items);
         return false;
     }
 
-    font_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
-                                     SDL_TEXTUREACCESS_STATIC, width, height);
-    if (!font_texture) {
-        nk_font_atlas_clear(&atlas);
-        nk_buffer_free(&commands);
-        nk_free(&ctx);
+    SDL_Texture *next_texture = SDL_CreateTexture(
+        ui_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, width,
+        height);
+    if (!next_texture) {
+        nk_font_atlas_clear(&next);
+        free(ranges);
+        free(codepoints.items);
         return false;
     }
-    SDL_UpdateTexture(font_texture, NULL, image, width * 4);
-    SDL_SetTextureBlendMode(font_texture, SDL_BLENDMODE_BLEND);
+    SDL_UpdateTexture(next_texture, NULL, image, width * 4);
+    SDL_SetTextureBlendMode(next_texture, SDL_BLENDMODE_BLEND);
 
-    nk_font_atlas_end(&atlas, nk_handle_ptr(font_texture), &null_texture);
+    struct nk_draw_null_texture next_null;
+    nk_font_atlas_end(&next, nk_handle_ptr(next_texture), &next_null);
+
+    if (atlas.permanent.alloc) nk_font_atlas_clear(&atlas);
+    if (font_texture) SDL_DestroyTexture(font_texture);
+    atlas = next;
+    default_font = next_font;
+    null_texture = next_null;
+    font_texture = next_texture;
+    free(font_cjk_ranges);
+    font_cjk_ranges = ranges;
+
     nk_style_set_font(&ctx, &default_font->handle);
+    apply_style_scale();
+    free(codepoints.items);
+    return true;
+}
 
-    int window_width = 0;
-    int window_height = 0;
-    SDL_GetWindowSizeInPixels(window, &window_width, &window_height);
-    panel_rect = (SDL_FRect){
-        (float)window_width - 300.0f - 12.0f,
-        12.0f,
-        300.0f,
-        620.0f,
-    };
-    if (panel_rect.x < 8.0f) panel_rect.x = 8.0f;
-    if (panel_rect.y + panel_rect.h > (float)window_height) {
-        panel_rect.h = (float)window_height - panel_rect.y - 8.0f;
+/* ------------------------------------------------------------------ */
+/* 三个可拖动面板的几何                                                */
+/* ------------------------------------------------------------------ */
+
+static void place_panel(ww_ui_panel *panel, float width, float height,
+                        float default_x, float default_y, float window_width,
+                        float window_height)
+{
+    if (width > window_width) width = window_width;
+    if (height > window_height) height = window_height;
+    if (width < 80.0f * ui_scale) width = fminf(80.0f * ui_scale, window_width);
+    if (height < 60.0f * ui_scale) height = fminf(60.0f * ui_scale, window_height);
+
+    float x = panel->placed ? panel->saved_x : default_x;
+    float y = panel->placed ? panel->saved_y : default_y;
+    if (x + width > window_width) x = window_width - width;
+    if (y + height > window_height) y = window_height - height;
+    if (x < 0.0f) x = 0.0f;
+    if (y < 0.0f) y = 0.0f;
+
+    panel->rect = (SDL_FRect){ x, y, width, height };
+    if (panel->placed) {
+        panel->saved_x = x;
+        panel->saved_y = y;
     }
-    if (panel_rect.h < 120.0f) panel_rect.h = 120.0f;
+}
+
+static void layout_panels(float window_width, float window_height)
+{
+    float scale = ui_scale;
+    float margin = 12.0f * scale;
+
+    float control_width = fminf(336.0f * scale, window_width - 2 * margin);
+    if (control_width < 160.0f * scale) control_width = window_width;
+    float control_height = fminf(580.0f * scale, window_height - 2 * margin);
+    if (control_height < 80.0f * scale) control_height = window_height;
+    place_panel(&panels[WW_UI_PANEL_CONTROL], control_width, control_height,
+                window_width - control_width - margin, margin, window_width,
+                window_height);
+
+    float images_width = fminf(268.0f * scale, window_width - 2 * margin);
+    if (images_width < 140.0f * scale) images_width = window_width;
+    float images_height = fminf(390.0f * scale, window_height - 2 * margin);
+    if (images_height < 80.0f * scale) images_height = window_height;
+    place_panel(&panels[WW_UI_PANEL_IMAGES], images_width, images_height,
+                margin, margin, window_width, window_height);
+
+    float histogram_width = fminf(300.0f * scale, window_width - 2 * margin);
+    if (histogram_width < 120.0f * scale) histogram_width = window_width;
+    float histogram_height = fminf(108.0f * scale, window_height - 2 * margin);
+    if (histogram_height < 50.0f * scale) histogram_height = window_height;
+    place_panel(&panels[WW_UI_PANEL_HISTOGRAM], histogram_width,
+                histogram_height, margin,
+                window_height - histogram_height - margin, window_width,
+                window_height);
+}
+
+static float window_header_height(void)
+{
+    if (!ctx.style.font) return 24.0f * ui_scale;
+    return ctx.style.font->height +
+           2.0f * ctx.style.window.header.padding.y +
+           2.0f * ctx.style.window.header.label_padding.y +
+           2.0f * ctx.style.window.border + 4.0f * ui_scale;
+}
+
+/* 直方图面板顶部标题条高度；overlay 画直方图时共用。 */
+float ww_ui_histogram_header_height(void)
+{
+    return 22.0f * ui_scale;
+}
+
+bool ww_ui_histogram_bounds(SDL_FRect *out)
+{
+    if (!initialized || !out) return false;
+    *out = panels[WW_UI_PANEL_HISTOGRAM].rect;
+    return out->w > 0.0f && out->h > 0.0f;
+}
+
+bool ww_ui_contains(float window_x, float window_y)
+{
+    if (!initialized) return false;
+    float x = 0.0f;
+    float y = 0.0f;
+    window_to_render(window_x, window_y, &x, &y);
+    for (int i = 0; i < WW_UI_PANEL_COUNT; ++i) {
+        if (point_in_rect(&panels[i].rect, x, y)) return true;
+    }
+    return false;
+}
+
+/* 返回鼠标所在的“可拖动区域”面板编号；-1 表示没有命中。 */
+static int panel_drag_target(float x, float y)
+{
+    float header = window_header_height();
+    for (int i = 0; i < WW_UI_PANEL_HISTOGRAM; ++i) {
+        if (point_in_rect(&panels[i].rect, x, y) &&
+            y <= panels[i].rect.y + header) {
+            return i;
+        }
+    }
+    if (point_in_rect(&panels[WW_UI_PANEL_HISTOGRAM].rect, x, y)) {
+        return WW_UI_PANEL_HISTOGRAM;
+    }
+    return -1;
+}
+
+static void reset_panel_position(int index)
+{
+    if (index < 0 || index >= WW_UI_PANEL_COUNT) return;
+    panels[index].placed = false;
+    dragged_panel = -1;
+    layout_dirty = true;
+}
+
+static void begin_panel_drag(float x, float y, Uint8 clicks)
+{
+    int target = panel_drag_target(x, y);
+    if (target < 0) {
+        dragged_panel = -1;
+        return;
+    }
+    if (clicks >= 2) {
+        reset_panel_position(target);
+        return;
+    }
+    dragged_panel = target;
+    drag_offset_x = x - panels[target].rect.x;
+    drag_offset_y = y - panels[target].rect.y;
+}
+
+static void update_panel_drag(float x, float y)
+{
+    if (dragged_panel < 0) return;
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSizeInPixels(ui_window, &width, &height);
+    SDL_FRect *rect = &panels[dragged_panel].rect;
+    float nx = x - drag_offset_x;
+    float ny = y - drag_offset_y;
+    if (nx + rect->w > (float)width) nx = (float)width - rect->w;
+    if (ny + rect->h > (float)height) ny = (float)height - rect->h;
+    if (nx < 0.0f) nx = 0.0f;
+    if (ny < 0.0f) ny = 0.0f;
+    rect->x = nx;
+    rect->y = ny;
+    panels[dragged_panel].saved_x = nx;
+    panels[dragged_panel].saved_y = ny;
+    panels[dragged_panel].placed = true;
+    layout_dirty = true;
+}
+
+/* ------------------------------------------------------------------ */
+/* 公共生命周期                                                        */
+/* ------------------------------------------------------------------ */
+
+bool ww_ui_init(SDL_Window *window, SDL_Renderer *renderer)
+{
+    if (initialized) return true;
+    ui_window = window;
+    ui_renderer = renderer;
+    ui_scale = window_display_scale(window);
+    layout_scale = ui_scale;
+
+    if (!nk_init_default(&ctx, NULL)) return false;
+    nk_buffer_init_default(&commands);
+
+    if (!rebuild_ui_fonts(NULL, ui_scale)) {
+        nk_buffer_free(&commands);
+        nk_free(&ctx);
+        return false;
+    }
+
     initialized = true;
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSizeInPixels(window, &width, &height);
+    layout_panels((float)width, (float)height);
+    font_text_revision = 0;
+    font_rebuild_pending = false;
     return true;
 }
 
 void ww_ui_shutdown(void)
 {
     if (!initialized) return;
-    nk_font_atlas_clear(&atlas);
+    if (atlas.permanent.alloc) nk_font_atlas_clear(&atlas);
+    free(font_cjk_ranges);
+    font_cjk_ranges = NULL;
     nk_buffer_free(&commands);
     nk_free(&ctx);
     SDL_DestroyTexture(font_texture);
     font_texture = NULL;
     initialized = false;
+}
+
+void ww_ui_set_scale(float scale)
+{
+    if (!(scale > 0.0f)) scale = 1.0f;
+    if (scale < 1.0f) scale = 1.0f;
+    if (fabsf(scale - ui_scale) < 0.001f) return;
+    ui_scale = scale;
+    font_rebuild_pending = true;
 }
 
 void ww_ui_input_begin(void)
@@ -144,6 +574,14 @@ void ww_ui_input_begin(void)
 void ww_ui_input_end(void)
 {
     if (initialized) nk_input_end(&ctx);
+}
+
+void ww_ui_discard_frame(void)
+{
+    if (!initialized) return;
+    /* 与 ww_ui_render 的收尾一致：清空命令与窗口状态表。 */
+    nk_clear(&ctx);
+    nk_buffer_clear(&commands);
 }
 
 void ww_ui_handle_event(const SDL_Event *event)
@@ -195,6 +633,13 @@ void ww_ui_handle_event(const SDL_Event *event)
             break;
         default: break;
         }
+        if (event->button.button == SDL_BUTTON_LEFT) {
+            if (down) {
+                begin_panel_drag(x, y, event->button.clicks);
+            } else {
+                dragged_panel = -1;
+            }
+        }
         break;
     }
 
@@ -203,6 +648,7 @@ void ww_ui_handle_event(const SDL_Event *event)
         float y = 0.0f;
         window_to_render(event->motion.x, event->motion.y, &x, &y);
         nk_input_motion(&ctx, x, y);
+        update_panel_drag(x, y);
         break;
     }
 
@@ -225,272 +671,452 @@ void ww_ui_handle_event(const SDL_Event *event)
     }
 }
 
-bool ww_ui_contains(float window_x, float window_y)
+/* ------------------------------------------------------------------ */
+/* 面板内容                                                            */
+/* ------------------------------------------------------------------ */
+
+static bool build_control_panel(ww_app_state *state)
 {
-    if (!initialized) return false;
-    float x = 0.0f;
-    float y = 0.0f;
-    window_to_render(window_x, window_y, &x, &y);
-    return x >= panel_rect.x && y >= panel_rect.y &&
-           x <= panel_rect.x + panel_rect.w &&
-           y <= panel_rect.y + panel_rect.h;
+    bool changed = false;
+    const SDL_FRect rect = panels[WW_UI_PANEL_CONTROL].rect;
+    if (!nk_begin(&ctx, "wwview", nk_rect(rect.x, rect.y, rect.w, rect.h),
+                  NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+        return changed;
+    }
+
+    char line[256];
+    if (state->path) {
+        nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+        nk_label(&ctx, ww_app_display_name(state, line, sizeof(line)),
+                 NK_TEXT_LEFT);
+    }
+
+    nk_layout_row_dynamic(&ctx, button_row_height(), 2);
+    if (ww_dialog_busy()) {
+        nk_label(&ctx, "file dialog open...", NK_TEXT_LEFT);
+    } else {
+        if (nk_button_label(&ctx, "Open image...")) {
+            if (ww_app_open_file_dialog(state)) changed = true;
+        }
+        if (nk_button_label(&ctx, "Open folder...")) {
+            if (ww_app_open_folder_dialog(state)) changed = true;
+        }
+    }
+
+    if (state->status[0]) {
+        nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+        nk_label(&ctx, state->status, NK_TEXT_LEFT);
+    }
+
+    if (!state->image) {
+        nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+        nk_label(&ctx, "No image loaded", NK_TEXT_LEFT);
+        nk_label(&ctx, "Open an image or folder, or drop a file here.",
+                 NK_TEXT_LEFT);
+        if (state->directory && ascii_text(state->directory)) {
+            nk_label(&ctx, state->directory, NK_TEXT_LEFT);
+        }
+        nk_label(&ctx, "Drag title bar to move.", NK_TEXT_LEFT);
+        nk_end(&ctx);
+        return changed;
+    }
+
+    snprintf(line, sizeof(line), "%ux%u  %u-bit", state->image->width,
+             state->image->height, state->image->bits_stored);
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    nk_label(&ctx, line, NK_TEXT_LEFT);
+
+    const ww_value_scale *scale = &state->image->scale;
+    double minimum = ww_scale_to_modality(scale, state->stats.min_value);
+    double maximum = ww_scale_to_modality(scale, state->stats.max_value);
+    if (maximum <= minimum) maximum = minimum + 1.0;
+    double maximum_width = ww_scale_width_to_modality(
+        scale, ww_image_max_value(state->image->bits_stored));
+    if (maximum_width < 1.0) maximum_width = 1.0;
+
+    nk_layout_row_begin(&ctx, NK_DYNAMIC, button_row_height(), 2);
+    nk_layout_row_push(&ctx, 0.28f);
+    nk_label(&ctx, "Level", NK_TEXT_LEFT);
+    nk_layout_row_push(&ctx, 0.72f);
+    float level = (float)ww_scale_to_modality(scale,
+                                               state->window_setting.level);
+    if (nk_slider_float(&ctx, (float)minimum, &level, (float)maximum,
+                        (float)((maximum - minimum) / 200.0 + 0.01))) {
+        state->window_setting.level =
+            ww_scale_to_storage(scale, (double)level);
+        state->interaction.roi_windowed = false;
+        state->dicom_window_index = -1;
+        ww_app_rebuild_lut(state);
+        changed = true;
+    }
+    nk_layout_row_end(&ctx);
+
+    nk_layout_row_begin(&ctx, NK_DYNAMIC, button_row_height(), 2);
+    nk_layout_row_push(&ctx, 0.28f);
+    nk_label(&ctx, "Width", NK_TEXT_LEFT);
+    nk_layout_row_push(&ctx, 0.72f);
+    float window_width = (float)ww_scale_width_to_modality(
+        scale, state->window_setting.width);
+    if (nk_slider_float(&ctx, 1.0f, &window_width, (float)maximum_width,
+                        (float)(maximum_width / 200.0 + 0.01))) {
+        state->window_setting.width =
+            ww_scale_width_to_storage(scale, (double)window_width);
+        if (state->window_setting.width < 1.0) {
+            state->window_setting.width = 1.0;
+        }
+        state->interaction.roi_windowed = false;
+        state->dicom_window_index = -1;
+        ww_app_rebuild_lut(state);
+        changed = true;
+    }
+    nk_layout_row_end(&ctx);
+
+    nk_layout_row_dynamic(&ctx, button_row_height(), 3);
+    if (nk_button_label(&ctx, "Auto")) {
+        ww_app_apply_auto_window(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Reset")) {
+        ww_app_reset_window(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Fit")) {
+        state->fit_to_window = true;
+        changed = true;
+    }
+
+    nk_layout_row_dynamic(&ctx, button_row_height(), 3);
+    for (int i = 0; i < 6; ++i) {
+        char preset[8];
+        snprintf(preset, sizeof(preset), "%d", i + 1);
+        if (nk_button_label(&ctx, preset)) {
+            ww_app_apply_preset(state, (size_t)i);
+            changed = true;
+        }
+    }
+
+    if (state->image->window_count > 0) {
+        nk_layout_row_dynamic(&ctx, button_row_height(), 1);
+        int shown = state->dicom_window_index >= 0
+            ? state->dicom_window_index + 1 : 0;
+        if (shown > 0) {
+            snprintf(line, sizeof(line), "DICOM W/L %d/%d", shown,
+                     state->image->window_count);
+        } else {
+            snprintf(line, sizeof(line), "DICOM W/L (1/%d)",
+                     state->image->window_count);
+        }
+        if (nk_button_label(&ctx, line)) {
+            if (ww_app_cycle_dicom_window(state)) changed = true;
+        }
+    }
+
+    nk_layout_row_dynamic(&ctx, label_row_height(), 2);
+    int invert = state->invert ? 1 : 0;
+    if (nk_checkbox_label(&ctx, "Invert", &invert)) {
+        state->invert = invert != 0;
+        ww_app_rebuild_lut(state);
+        changed = true;
+    }
+    int labels = state->show_labels ? 1 : 0;
+    if (nk_checkbox_label(&ctx, "Labels", &labels)) {
+        state->show_labels = labels != 0;
+        changed = true;
+    }
+    int annotations = state->show_annotations ? 1 : 0;
+    if (nk_checkbox_label(&ctx, "Annotations", &annotations)) {
+        state->show_annotations = annotations != 0;
+        changed = true;
+    }
+    int edit = state->annotations.edit_mode ? 1 : 0;
+    if (nk_checkbox_label(&ctx, "Edit mode", &edit)) {
+        state->annotations.edit_mode = edit != 0;
+        state->show_annotations = true;
+        state->annotation_dragging = false;
+        state->annotation_drag_pushed = false;
+        state->label_editing = false;
+        SDL_StopTextInput(state->window);
+        changed = true;
+    }
+
+    nk_layout_row_dynamic(&ctx, button_row_height(), 2);
+    if (nk_button_label(&ctx, "Record ROI")) {
+        ww_app_record_roi(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Export ROI")) {
+        ww_app_export_records(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Import ROI")) {
+        ww_app_import_records(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Clear records")) {
+        ww_app_clear_records(state);
+        changed = true;
+    }
+
+    if (state->image->frames > 1) {
+        nk_layout_row_dynamic(&ctx, button_row_height(), 2);
+        snprintf(line, sizeof(line), "Prev frame  (%u/%u)",
+                 state->frame_index + 1, state->image->frames);
+        if (nk_button_label(&ctx, line)) {
+            ww_app_switch_frame(state, -1);
+            changed = true;
+        }
+        snprintf(line, sizeof(line), "Next frame  (%u/%u)",
+                 state->frame_index + 1, state->image->frames);
+        if (nk_button_label(&ctx, line)) {
+            ww_app_switch_frame(state, 1);
+            changed = true;
+        }
+    }
+
+    if (state->record_count > 0) {
+        float group_height = (label_row_height() + 4.0f * ui_scale) *
+                                 (float)state->record_count +
+                             8.0f * ui_scale;
+        if (group_height > 100.0f * ui_scale) group_height = 100.0f * ui_scale;
+        if (group_height < 36.0f * ui_scale) group_height = 36.0f * ui_scale;
+        nk_layout_row_dynamic(&ctx, group_height, 1);
+        if (nk_group_begin(&ctx, "ROI records", NK_WINDOW_BORDER)) {
+            nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+            for (size_t i = 0; i < state->record_count; ++i) {
+                const ww_roi_record *record = &state->records[i];
+                snprintf(line, sizeof(line), "#%u f%u %.0fx%.0f L%.0f W%.0f",
+                         record->id, record->frame + 1, record->rect.width,
+                         record->rect.height, record->window_modality.level,
+                         record->window_modality.width);
+                int active = 0;
+                if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
+                    if (ww_app_replay_record(state, i)) changed = true;
+                }
+            }
+            nk_group_end(&ctx);
+        }
+    }
+
+    if (state->annotations.count > 0) {
+        float group_height = (label_row_height() + 4.0f * ui_scale) *
+                                 (float)state->annotations.count +
+                             8.0f * ui_scale;
+        if (group_height > 100.0f * ui_scale) group_height = 100.0f * ui_scale;
+        if (group_height < 36.0f * ui_scale) group_height = 36.0f * ui_scale;
+        nk_layout_row_dynamic(&ctx, group_height, 1);
+        if (nk_group_begin(&ctx, "Annotations", NK_WINDOW_BORDER)) {
+            nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+            for (uint32_t i = 0; i < state->annotations.count; ++i) {
+                const ww_shape *shape = &state->annotations.shapes[i];
+                snprintf(line, sizeof(line), "%u  %s%s", i + 1,
+                         shape->label ? shape->label : "(no label)",
+                         shape->visible ? "" : "  [hidden]");
+                int active =
+                    state->annotations.selected_index == (int32_t)i ? 1 : 0;
+                if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
+                    ww_annotation_select(&state->annotations,
+                                         active ? (int32_t)i : -1);
+                    state->show_annotations = true;
+                    changed = true;
+                }
+            }
+            nk_group_end(&ctx);
+        }
+
+        nk_layout_row_dynamic(&ctx, button_row_height(), 2);
+        if (nk_button_label(&ctx, "Hide/Show")) {
+            ww_annotation_toggle_visible(&state->annotations,
+                                         state->annotations.selected_index);
+            changed = true;
+        }
+        if (nk_button_label(&ctx, "Delete annot.")) {
+            ww_annotation_delete(&state->annotations,
+                                 state->annotations.selected_index);
+            changed = true;
+        }
+    }
+
+    if (state->annotations.count > 0 || state->annotations.source_path ||
+        state->annotations.dirty) {
+        nk_layout_row_dynamic(&ctx, button_row_height(), 1);
+        if (nk_button_label(&ctx, "Save annotations")) {
+            ww_error error = ww_annotations_save(&state->annotations);
+            if (error != WW_OK) {
+                fprintf(stderr, "annotation save failed: %s\n",
+                        ww_error_string(error));
+            }
+            changed = true;
+        }
+    }
+
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    snprintf(line, sizeof(line), "ROI records: %zu   Annotations: %u%s",
+             state->record_count, state->annotations.count,
+             state->annotations.dirty ? " (dirty)" : "");
+    nk_label(&ctx, line, NK_TEXT_LEFT);
+
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    nk_label(&ctx, "Drag title bar to move.", NK_TEXT_LEFT);
+
+    nk_end(&ctx);
+    return changed;
+}
+
+static bool build_images_panel(ww_app_state *state)
+{
+    bool changed = false;
+    const SDL_FRect rect = panels[WW_UI_PANEL_IMAGES].rect;
+    if (!nk_begin(&ctx, "Images", nk_rect(rect.x, rect.y, rect.w, rect.h),
+                  NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+        return changed;
+    }
+
+    char line[512];
+    if (state->file_count == 0) {
+        nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+        nk_label(&ctx, "No image list", NK_TEXT_LEFT);
+        nk_label(&ctx, "Open a file or folder.", NK_TEXT_LEFT);
+        nk_end(&ctx);
+        return changed;
+    }
+
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    snprintf(line, sizeof(line), "Image %zu / %zu%s", state->file_index + 1,
+             state->file_count, state->loading ? "  (loading...)" : "");
+    nk_label(&ctx, line, NK_TEXT_LEFT);
+
+    float list_stride =
+        button_row_height() + fmaxf(0.0f, ctx.style.window.spacing.y);
+    float list_height = list_stride * 6.0f + 12.0f * ui_scale;
+    nk_layout_row_dynamic(&ctx, list_height, 1);
+    struct nk_list_view view;
+    int row_height = (int)button_row_height();
+    if (nk_list_view_begin(&ctx, &view, "image_list", NK_WINDOW_BORDER,
+                           row_height, (int)state->file_count)) {
+        bool scroll_to_current = state->file_index != images_seen_index ||
+                                 state->text_revision != images_seen_revision;
+        images_seen_index = state->file_index;
+        images_seen_revision = state->text_revision;
+
+        int first = view.begin;
+        int last = view.end;
+        if (last > (int)state->file_count) last = (int)state->file_count;
+        if (scroll_to_current) {
+            int span = last - first;
+            /* list_view 的 count 向上取整，最后一行可能只露出一点，
+             * 自动滚动时少算一行，保证选中项完整可见。 */
+            if (span > 1) --span;
+            if (span < 1) span = 1;
+            int target = (int)state->file_index - span / 2;
+            if (target < 0) target = 0;
+            if (target > (int)state->file_count - span) {
+                target = (int)state->file_count - span;
+            }
+            if (target < 0) target = 0;
+            first = target;
+            last = target + span;
+            if (last > (int)state->file_count) {
+                last = (int)state->file_count;
+            }
+        }
+
+        for (int i = first; i < last; ++i) {
+            nk_layout_row_dynamic(&ctx, (float)row_height, 1);
+            snprintf(line, sizeof(line), "%d  %s", i + 1,
+                     ww_app_file_label(state, (size_t)i));
+            int active = (size_t)i == state->file_index ? 1 : 0;
+            if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
+                if (ww_app_switch_to_image(state, (size_t)i)) changed = true;
+            }
+        }
+        nk_list_view_end(&view);
+
+        if (scroll_to_current) {
+            int stride =
+                row_height + (int)fmaxf(0.0f, ctx.style.window.spacing.y);
+            *view.scroll_pointer = (nk_uint)(first * stride);
+            changed = true;
+        }
+    }
+
+    nk_layout_row_dynamic(&ctx, button_row_height(), 4);
+    if (nk_button_label(&ctx, "First")) {
+        if (ww_app_switch_to_image(state, 0)) changed = true;
+    }
+    if (nk_button_label(&ctx, "Prev")) {
+        if (ww_app_switch_image(state, -1)) changed = true;
+    }
+    if (nk_button_label(&ctx, "Next")) {
+        if (ww_app_switch_image(state, 1)) changed = true;
+    }
+    if (nk_button_label(&ctx, "Last")) {
+        if (ww_app_switch_to_image(state, state->file_count - 1)) {
+            changed = true;
+        }
+    }
+
+    nk_layout_row_dynamic(&ctx, button_row_height(), 2);
+    if (nk_button_label(&ctx, "Refresh")) {
+        if (ww_app_refresh_image_list(state)) changed = true;
+    }
+    snprintf(line, sizeof(line), "Sort: %s",
+             state->files_descending ? "Z-A" : "A-Z");
+    if (nk_button_label(&ctx, line)) {
+        ww_app_toggle_image_sort(state);
+        changed = true;
+    }
+
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    nk_label(&ctx, "Click a row to open it.", NK_TEXT_LEFT);
+
+    nk_end(&ctx);
+    return changed;
 }
 
 bool ww_ui_build(ww_app_state *state)
 {
     if (!initialized || !state) return false;
 
+    if (font_rebuild_pending || state->text_revision != font_text_revision) {
+        if (!rebuild_ui_fonts(state, ui_scale)) {
+            fprintf(stderr, "wwview: UI font rebuild failed\n");
+        }
+        font_rebuild_pending = false;
+        font_text_revision = state->text_revision;
+    }
+
+    if (fabsf(ui_scale - layout_scale) > 0.001f) {
+        float ratio = ui_scale / layout_scale;
+        for (int i = 0; i < WW_UI_PANEL_COUNT; ++i) {
+            if (panels[i].placed) {
+                panels[i].saved_x *= ratio;
+                panels[i].saved_y *= ratio;
+            }
+        }
+        layout_scale = ui_scale;
+    }
+
     int width = 0;
     int height = 0;
     SDL_GetWindowSizeInPixels(ui_window, &width, &height);
-    const float panel_width = 300.0f;
-    float panel_height = 620.0f;
-    float x = (float)width - panel_width - 12.0f;
-    if (x < 8.0f) x = 8.0f;
-    float y = 12.0f;
-    if (y + panel_height > (float)height) {
-        panel_height = (float)height - y - 8.0f;
+    layout_panels((float)width, (float)height);
+
+    /* 让鼠标悬停的面板成为 Nuklear 的 active window，滚轮才能滚动其
+     * 内容（包括图像列表和过长的 wwview 面板）。 */
+    float mouse_x = ctx.input.mouse.pos.x;
+    float mouse_y = ctx.input.mouse.pos.y;
+    for (int i = 0; i < WW_UI_PANEL_HISTOGRAM; ++i) {
+        if (!point_in_rect(&panels[i].rect, mouse_x, mouse_y)) continue;
+        nk_window_set_focus(&ctx, i == WW_UI_PANEL_CONTROL ? "wwview"
+                                                           : "Images");
+        break;
     }
-    if (panel_height < 120.0f) panel_height = 120.0f;
-    panel_rect = (SDL_FRect){ x, y, panel_width, panel_height };
 
-    bool changed = false;
-    nk_clear(&ctx);
+    bool changed = layout_dirty;
+    layout_dirty = false;
 
-    if (nk_begin(&ctx, "wwview", nk_rect(x, y, panel_width, panel_height),
-                 NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
-        nk_layout_row_dynamic(&ctx, 20, 1);
-        if (state->path) {
-            char display[256];
-            nk_label(&ctx, ww_app_display_name(state, display, sizeof(display)),
-                     NK_TEXT_LEFT);
-        } else {
-            nk_label(&ctx, "no image", NK_TEXT_LEFT);
-        }
-
-        nk_layout_row_dynamic(&ctx, 24, 2);
-        if (ww_dialog_busy()) {
-            nk_label(&ctx, "file dialog open...", NK_TEXT_LEFT);
-        } else {
-            if (nk_button_label(&ctx, "Open image...")) {
-                if (ww_app_open_file_dialog(state)) changed = true;
-            }
-            if (nk_button_label(&ctx, "Open folder...")) {
-                if (ww_app_open_folder_dialog(state)) changed = true;
-            }
-        }
-
-        if (state->status[0]) {
-            nk_layout_row_dynamic(&ctx, 20, 1);
-            nk_label(&ctx, state->status, NK_TEXT_LEFT);
-        }
-
-        if (!state->image) {
-            nk_layout_row_dynamic(&ctx, 20, 1);
-            nk_label(&ctx, "No image loaded", NK_TEXT_LEFT);
-            nk_label(&ctx, "Open an image or folder, or drop a file here.",
-                     NK_TEXT_LEFT);
-            if (state->directory && ascii_text(state->directory)) {
-                nk_label(&ctx, state->directory, NK_TEXT_LEFT);
-            }
-        }
-
-        if (state->image) {
-            char line[128];
-            snprintf(line, sizeof(line), "%ux%u  %u-bit", state->image->width,
-                     state->image->height, state->image->bits_stored);
-            nk_label(&ctx, line, NK_TEXT_LEFT);
-
-            const ww_value_scale *scale = &state->image->scale;
-            double minimum = ww_scale_to_modality(scale, state->stats.min_value);
-            double maximum = ww_scale_to_modality(scale, state->stats.max_value);
-            if (maximum <= minimum) maximum = minimum + 1.0;
-            double maximum_width =
-                ww_scale_width_to_modality(scale,
-                                           ww_image_max_value(state->image->bits_stored));
-            if (maximum_width < 1.0) maximum_width = 1.0;
-
-            nk_layout_row_dynamic(&ctx, 24, 1);
-            nk_label(&ctx, "Level", NK_TEXT_LEFT);
-            float level = (float)ww_scale_to_modality(
-                scale, state->window_setting.level);
-            if (nk_slider_float(&ctx, (float)minimum, &level, (float)maximum,
-                                (float)((maximum - minimum) / 200.0 + 0.01))) {
-                state->window_setting.level =
-                    ww_scale_to_storage(scale, (double)level);
-                ww_app_rebuild_lut(state);
-                changed = true;
-            }
-
-            nk_label(&ctx, "Width", NK_TEXT_LEFT);
-            float window_width = (float)ww_scale_width_to_modality(
-                scale, state->window_setting.width);
-            if (nk_slider_float(&ctx, 1.0f, &window_width,
-                                (float)maximum_width,
-                                (float)(maximum_width / 200.0 + 0.01))) {
-                state->window_setting.width =
-                    ww_scale_width_to_storage(scale, (double)window_width);
-                if (state->window_setting.width < 1.0) {
-                    state->window_setting.width = 1.0;
-                }
-                ww_app_rebuild_lut(state);
-                changed = true;
-            }
-
-            nk_layout_row_dynamic(&ctx, 24, 3);
-            if (nk_button_label(&ctx, "Auto")) {
-                ww_app_apply_auto_window(state);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Reset")) {
-                ww_app_reset_window(state);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Fit")) {
-                state->fit_to_window = true;
-                changed = true;
-            }
-
-            nk_layout_row_dynamic(&ctx, 24, 3);
-            for (int i = 0; i < 6; ++i) {
-                char preset[8];
-                snprintf(preset, sizeof(preset), "%d", i + 1);
-                if (nk_button_label(&ctx, preset)) {
-                    ww_app_apply_preset(state, (size_t)i);
-                    changed = true;
-                }
-            }
-
-            nk_layout_row_dynamic(&ctx, 22, 2);
-            int invert = state->invert ? 1 : 0;
-            if (nk_checkbox_label(&ctx, "Invert", &invert)) {
-                state->invert = invert != 0;
-                ww_app_rebuild_lut(state);
-                changed = true;
-            }
-            int labels = state->show_labels ? 1 : 0;
-            if (nk_checkbox_label(&ctx, "Labels", &labels)) {
-                state->show_labels = labels != 0;
-                changed = true;
-            }
-            int annotations = state->show_annotations ? 1 : 0;
-            if (nk_checkbox_label(&ctx, "Annotations", &annotations)) {
-                state->show_annotations = annotations != 0;
-                changed = true;
-            }
-            int edit = state->annotations.edit_mode ? 1 : 0;
-            if (nk_checkbox_label(&ctx, "Edit mode", &edit)) {
-                state->annotations.edit_mode = edit != 0;
-                state->show_annotations = true;
-                state->annotation_dragging = false;
-                changed = true;
-            }
-
-            nk_layout_row_dynamic(&ctx, 24, 2);
-            if (nk_button_label(&ctx, "Record ROI")) {
-                ww_app_record_roi(state);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Save annot.")) {
-                ww_annotations_save(&state->annotations);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Export ROI")) {
-                ww_app_export_records(state);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Import ROI")) {
-                ww_app_import_records(state);
-                changed = true;
-            }
-            if (state->image->frames > 1) {
-                if (nk_button_label(&ctx, "Prev frame")) {
-                    ww_app_switch_frame(state, -1);
-                    changed = true;
-                }
-                if (nk_button_label(&ctx, "Next frame")) {
-                    ww_app_switch_frame(state, 1);
-                    changed = true;
-                }
-            }
-            if (nk_button_label(&ctx, "Prev image")) {
-                ww_app_switch_image(state, -1);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Next image")) {
-                ww_app_switch_image(state, 1);
-                changed = true;
-            }
-
-            nk_layout_row_dynamic(&ctx, 120, 1);
-            if (nk_group_begin(&ctx, "ROI records", NK_WINDOW_BORDER)) {
-                nk_layout_row_dynamic(&ctx, 20, 1);
-                if (state->record_count == 0) {
-                    nk_label(&ctx, "no records", NK_TEXT_LEFT);
-                }
-                for (size_t i = 0; i < state->record_count; ++i) {
-                    const ww_roi_record *record = &state->records[i];
-                    snprintf(line, sizeof(line), "#%u f%u %.0fx%.0f L%.0f W%.0f",
-                             record->id, record->frame + 1, record->rect.width,
-                             record->rect.height,
-                             record->window_modality.level,
-                             record->window_modality.width);
-                    int active = 0;
-                    if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
-                        if (ww_app_replay_record(state, i)) changed = true;
-                    }
-                }
-                nk_group_end(&ctx);
-            }
-
-            nk_layout_row_dynamic(&ctx, 120, 1);
-            if (nk_group_begin(&ctx, "Annotations", NK_WINDOW_BORDER)) {
-                nk_layout_row_dynamic(&ctx, 20, 1);
-                if (state->annotations.count == 0) {
-                    nk_label(&ctx, "no annotations", NK_TEXT_LEFT);
-                }
-                for (uint32_t i = 0; i < state->annotations.count; ++i) {
-                    const ww_shape *shape = &state->annotations.shapes[i];
-                    snprintf(line, sizeof(line), "%u  %s%s", i + 1,
-                             ascii_text(shape->label) ? shape->label
-                                                      : "shape",
-                             shape->visible ? "" : "  [hidden]");
-                    int active = state->annotations.selected_index == (int32_t)i
-                        ? 1 : 0;
-                    if (nk_selectable_label(&ctx, line, NK_TEXT_LEFT, &active)) {
-                        ww_annotation_select(&state->annotations,
-                                             active ? (int32_t)i : -1);
-                        state->show_annotations = true;
-                        changed = true;
-                    }
-                }
-                nk_group_end(&ctx);
-            }
-
-            nk_layout_row_dynamic(&ctx, 24, 2);
-            if (nk_button_label(&ctx, "Hide/Show")) {
-                ww_annotation_toggle_visible(
-                    &state->annotations,
-                    state->annotations.selected_index);
-                changed = true;
-            }
-            if (nk_button_label(&ctx, "Delete annot.")) {
-                ww_annotation_delete(&state->annotations,
-                                     state->annotations.selected_index);
-                changed = true;
-            }
-
-            nk_layout_row_dynamic(&ctx, 20, 1);
-            snprintf(line, sizeof(line), "ROI records: %zu", state->record_count);
-            nk_label(&ctx, line, NK_TEXT_LEFT);
-            snprintf(line, sizeof(line), "Annotations: %u%s",
-                     state->annotations.count,
-                     state->annotations.dirty ? " (dirty)" : "");
-            nk_label(&ctx, line, NK_TEXT_LEFT);
-        }
-
-    }
-    nk_end(&ctx);
+    if (build_control_panel(state)) changed = true;
+    if (build_images_panel(state)) changed = true;
     return changed;
 }
 

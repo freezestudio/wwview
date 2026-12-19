@@ -17,5 +17,8 @@ bool     ww_font_can_render(const ww_font *font, const char *text);
 void     ww_font_draw(const ww_font *font, const char *text, float x, float y,
                       SDL_Color color);
 float    ww_font_height(const ww_font *font);
+float    ww_font_text_width(const ww_font *font, const char *text);
+/* 与 ww_font_create_default 使用相同的系统字体查找顺序。 */
+const char *ww_font_default_path(void);
 
 #endif

@@ -82,6 +82,7 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构
 
 - **无图像启动 + 原生文件/目录浏览 + 拖放打开**，默认浏览 `~/datas`；
 - DICOM Part 10，Implicit/Explicit VR LE/BE，未压缩 8/16 位；
+- **DICOM 文件窗与 VOI**：保留全部多值 WindowCenter/Width，按 `W` 或面板按钮在文件窗间切换；`VOILUTFunction=SIGMOID` 时自动启用 SIGMOID 映射；
 - TIFF 8/16 位、大小端、条带读取（libtiff 处理压缩/字节序）；
 - 1%–99% 自动窗、6 个预设、存储域/模态值换算；
 - 65536 项 LUT + 屏幕像素 CPU 渲染；
@@ -100,13 +101,16 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构
 - **多帧播放**：未压缩/RLE 多帧 DICOM，`[`/`]` 切图像、`,`/`.` 切帧，逐帧统计/自动窗；
 - **异步解码**：图像切换在工作线程完成，加载期间 UI 不阻塞；
 - **图像 LRU 缓存**：缓存已解码图像（4 张 / 512 MB 上限），切换或复现记录命中缓存时不再重复解码；当前显示图像由应用持有，不参与淘汰；
-- **CJK 标签字体**：stb_truetype 按标注字符烘焙图集，中文标签正常显示；
-- **Nuklear 控制面板**：窗位/窗宽滑块、自动/重置/适应、6 个预设、反色、标注显示/编辑、ROI 记录与导入导出、上一张/下一张；
+- **CJK 标签字体**：stb_truetype 按标注字符烘焙图集，中文标签和中文文件名正常显示；
+- **高分屏字体与 UI 缩放**：按窗口显示比例（Retina 2x 等）缩放 Nuklear 字号、行高与面板尺寸；HUD 改用 stb_truetype 字体与半透明底板，不再使用 8px SDL 调试字体；标注顶点手柄同步缩放；
+- **可拖动面板**：wwview 控制面板、Images 列表面板和直方图面板均可拖动，双击复位，窗口缩放/换屏后自动收回可见区域；
+- **图像列表**：Images 面板列出当前图像列表，点击切换；First/Prev/Next/Last、Refresh 重扫目录、A-Z/Z-A 排序、滚轮滚动、当前项自动滚动可见；`Home`/`End`/`PageUp`/`PageDown` 键盘操作；
+- **Nuklear 控制面板**：窗位/窗宽滑块、自动/重置/适应、6 个预设、反色、标注显示/编辑、ROI 记录与导入导出、帧切换；修复 Nuklear 每帧两次 `nk_clear` 导致窗口状态（列表/面板滚动偏移）丢失的问题；
 - **ROI/标注列表**：点击记录复现，点击标注选中，隐藏/删除选中标注；
 - 滚轮缩放、右键平移、探针、反色、旋转/翻转、适应窗口；
 - 目录参数自动选择第一个 DICOM/TIFF。
 
-已用本机数据验证：55 个 Implicit LE DICOM + 6 个大小端 TIFF 全部加载；`dcmconv +te/+tb` 生成的 Explicit LE/BE 统计一致；`dcmcrle` 生成的 RLE 文件解码后统计与原始一致；`tests/fixtures/multiframe*.dcm` 验证 2 帧未压缩/RLE 解码与帧切换。
+已用本机数据验证：55 个 Implicit LE DICOM + 6 个大小端 TIFF 全部加载；`dcmconv +te/+tb` 生成的 Explicit LE/BE 统计一致；`dcmcrle` 生成的 RLE 文件解码后统计与原始一致；`tests/fixtures/multiframe*.dcm` 验证 2 帧未压缩/RLE 解码与帧切换；`test_dicom` 另通过运行时合成夹具覆盖 12 位有符号、MONOCHROME1、Padding 排除、多值窗/VOILUTFunction 与非支持传输语法。
 
 尚未接入：GPU 二阶段渲染、更完整的 Nuklear 主题/布局、签名/公证与三平台安装包。
 

@@ -30,7 +30,9 @@ typedef struct ww_app_state {
     ww_window         window_setting;
     ww_view           view;
     ww_voi_mode       voi_mode;
+    int               dicom_window_index;
     bool              invert;
+    float             ui_scale;
 
     uint8_t           lut[65536];
     char             *path;
@@ -38,6 +40,9 @@ typedef struct ww_app_state {
     size_t            file_count;
     size_t            file_index;
     char             *directory;
+    bool              files_recursive;
+    bool              files_descending;
+    uint32_t          text_revision;
     ww_roi_record    *records;
     size_t            record_count;
     size_t            record_capacity;
@@ -81,6 +86,7 @@ void ww_app_rebuild_lut(ww_app_state *state);
 void ww_app_apply_auto_window(ww_app_state *state);
 void ww_app_reset_window(ww_app_state *state);
 void ww_app_apply_preset(ww_app_state *state, size_t index);
+bool ww_app_cycle_dicom_window(ww_app_state *state);
 bool ww_app_apply_roi_window(ww_app_state *state);
 void ww_app_clear_roi(ww_app_state *state);
 void ww_app_reset(ww_app_state *state);
@@ -94,6 +100,10 @@ bool ww_app_record_roi(ww_app_state *state);
 bool ww_app_replay_record(ww_app_state *state, size_t index);
 void ww_app_clear_records(ww_app_state *state);
 bool ww_app_switch_image(ww_app_state *state, int delta);
+bool ww_app_switch_to_image(ww_app_state *state, size_t index);
+bool ww_app_refresh_image_list(ww_app_state *state);
+void ww_app_toggle_image_sort(ww_app_state *state);
+const char *ww_app_file_label(const ww_app_state *state, size_t index);
 bool ww_app_switch_frame(ww_app_state *state, int delta);
 bool ww_app_export_records(ww_app_state *state);
 bool ww_app_import_records(ww_app_state *state);
@@ -105,6 +115,7 @@ const char *ww_app_display_name(const ww_app_state *state, char *buffer,
                                 size_t size);
 void ww_app_update_cursor(ww_app_state *state, float screen_x, float screen_y);
 void ww_app_rebuild_font(ww_app_state *state);
+void ww_app_sync_ui_scale(ww_app_state *state);
 
 void ww_overlay_draw(const ww_app_state *state);
 

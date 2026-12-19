@@ -66,6 +66,42 @@ static const char *base_name(const char *path)
     return slash ? slash + 1 : path;
 }
 
+static float window_display_scale(SDL_Window *window)
+{
+    if (!window) return 1.0f;
+    float scale = SDL_GetWindowDisplayScale(window);
+    if (!(scale > 0.0f)) scale = SDL_GetWindowPixelDensity(window);
+    if (!(scale > 0.0f)) {
+        int pixel_width = 0;
+        int pixel_height = 0;
+        int logical_width = 0;
+        int logical_height = 0;
+        SDL_GetWindowSizeInPixels(window, &pixel_width, &pixel_height);
+        SDL_GetWindowSize(window, &logical_width, &logical_height);
+        if (logical_width > 0 && logical_height > 0) {
+            scale = (float)pixel_width / (float)logical_width;
+        }
+    }
+    if (!(scale > 0.0f)) scale = 1.0f;
+    /* 1.0 以下（缩小的虚拟显示）仍按 1.0 排版，保证文字可读。 */
+    if (scale < 1.0f) scale = 1.0f;
+    return scale;
+}
+
+void ww_app_sync_ui_scale(ww_app_state *state)
+{
+    if (!state || !state->window || !state->renderer) return;
+    float scale = window_display_scale(state->window);
+    if (state->font && fabsf(scale - state->ui_scale) < 0.001f) return;
+
+    state->ui_scale = scale;
+    ww_font_destroy(state->font);
+    state->font = ww_font_create_default(state->renderer, 16.0f * scale);
+    ww_app_rebuild_font(state);
+    ww_ui_set_scale(scale);
+    state->dirty = true;
+}
+
 static size_t frame_pixel_count(const ww_image *image)
 {
     return image ? (size_t)image->width * image->height : 0;
@@ -260,18 +296,22 @@ void ww_app_rebuild_lut(ww_app_state *state)
 
 void ww_app_rebuild_font(ww_app_state *state)
 {
-    if (!state || !state->font) return;
+    if (!state) return;
+    state->text_revision++;
+    if (!state->font) return;
 
     size_t count = state->annotations.count;
-    const char **labels = count > 0
-        ? malloc(count * sizeof(const char *))
-        : NULL;
-    if (count > 0 && !labels) return;
+    bool with_name = state->path != NULL;
+    size_t total = count + (with_name ? 1 : 0);
+    const char **labels =
+        total > 0 ? malloc(total * sizeof(const char *)) : NULL;
+    if (total > 0 && !labels) return;
 
     for (size_t i = 0; i < count; ++i) {
         labels[i] = state->annotations.shapes[i].label;
     }
-    ww_font_rebuild(state->font, labels, count);
+    if (with_name) labels[count] = base_name(state->path);
+    ww_font_rebuild(state->font, labels, total);
     free(labels);
 }
 
@@ -281,6 +321,7 @@ void ww_app_apply_auto_window(ww_app_state *state)
     state->window_setting =
         ww_window_auto(state->stats, state->image->bits_stored);
     state->interaction.roi_windowed = false;
+    state->dicom_window_index = -1;
     ww_app_rebuild_lut(state);
     state->dirty = true;
 }
@@ -291,6 +332,7 @@ void ww_app_reset_window(ww_app_state *state)
     state->window_setting =
         ww_window_auto(state->stats, state->image->bits_stored);
     state->interaction.roi_windowed = false;
+    state->dicom_window_index = -1;
     ww_app_rebuild_lut(state);
     state->dirty = true;
 }
@@ -302,8 +344,36 @@ void ww_app_apply_preset(ww_app_state *state, size_t index)
     if (!preset) return;
     state->window_setting = ww_window_from_preset(state->stats, preset);
     state->interaction.roi_windowed = false;
+    state->dicom_window_index = -1;
     ww_app_rebuild_lut(state);
     state->dirty = true;
+}
+
+bool ww_app_cycle_dicom_window(ww_app_state *state)
+{
+    if (!state || !state->image || state->image->window_count <= 0) {
+        return false;
+    }
+
+    int count = state->image->window_count;
+    if (count > 4) count = 4;
+    int next = state->dicom_window_index + 1;
+    if (next < 0 || next >= count) next = 0;
+
+    const ww_value_scale *scale = &state->image->scale;
+    double level = ww_scale_to_storage(scale,
+                                        state->image->window_centers[next]);
+    double width = state->image->window_widths[next];
+    if (!(width >= 1.0)) width = 1.0;
+    width = ww_scale_width_to_storage(scale, width);
+    if (!(width >= 1.0)) width = 1.0;
+
+    state->window_setting = (ww_window){ .level = level, .width = width };
+    state->dicom_window_index = next;
+    state->interaction.roi_windowed = false;
+    ww_app_rebuild_lut(state);
+    state->dirty = true;
+    return true;
 }
 
 bool ww_app_apply_roi_window(ww_app_state *state)
@@ -346,7 +416,9 @@ void ww_app_reset(ww_app_state *state)
     state->window_setting =
         ww_window_auto(state->stats, state->image->bits_stored);
     state->invert = false;
-    state->voi_mode = WW_VOI_DICOM;
+    state->voi_mode = state->image->voi_sigmoid ? WW_VOI_SIGMOID
+                                                : WW_VOI_DICOM;
+    state->dicom_window_index = -1;
     state->view.rotation = 0;
     state->view.flip_horizontal = false;
     state->view.flip_vertical = false;
@@ -400,22 +472,16 @@ const char *ww_app_display_name(const ww_app_state *state, char *buffer,
     }
 
     const char *name = base_name(state->path);
-    bool ascii = true;
-    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
-        if (*p >= 0x80) {
-            ascii = false;
-            break;
-        }
-    }
-
-    if (!ascii) {
+    if (!state->font || !ww_font_can_render(state->font, name)) {
         if (state->file_count > 1) {
             snprintf(buffer, size, "image %zu/%zu", state->file_index + 1,
                      state->file_count);
         } else {
             snprintf(buffer, size, "image");
         }
-    } else if (state->file_count > 1) {
+        return buffer;
+    }
+    if (state->file_count > 1) {
         snprintf(buffer, size, "%s  [%zu/%zu]", name, state->file_index + 1,
                  state->file_count);
     } else {
@@ -533,6 +599,15 @@ static void update_file_index(ww_app_state *state, const char *path)
     }
 }
 
+static void clamp_file_index(ww_app_state *state)
+{
+    if (state->file_count == 0) {
+        state->file_index = 0;
+    } else if (state->file_index >= state->file_count) {
+        state->file_index = state->file_count - 1;
+    }
+}
+
 /* 把上一张图像交还缓存；没有缓存或缓存不可用时直接释放。
  * path 的所有权一并转移，函数返回后不再使用。 */
 static void retire_image(ww_app_state *state, char *path, ww_image *image)
@@ -611,6 +686,7 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
                 state->annotations.image_width, state->annotations.image_height,
                 image->width, image->height);
     }
+    state->dicom_window_index = -1;
     state->annotations.image_width = image->width;
     state->annotations.image_height = image->height;
     if (state->annotations.count > 0) {
@@ -653,7 +729,8 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
         state->interaction = (ww_interaction){0};
         state->fit_to_window = true;
         state->invert = false;
-        state->voi_mode = WW_VOI_DICOM;
+        state->voi_mode = image->voi_sigmoid ? WW_VOI_SIGMOID
+                                             : WW_VOI_DICOM;
     }
     state->panning = false;
 
@@ -756,7 +833,11 @@ bool ww_app_open_image(ww_app_state *state, const char *path)
     state->files = has_list ? list.items : NULL;
     state->file_count = has_list ? list.count : 0;
     state->directory = directory;
+    state->files_recursive = false;
+    state->files_descending = false;
+    state->text_revision++;
     if (has_list) update_file_index(state, state->path);
+    clamp_file_index(state);
     return true;
 }
 
@@ -806,7 +887,11 @@ static bool open_directory_impl(ww_app_state *state, const char *path)
     state->files = list.items;
     state->file_count = list.count;
     state->directory = directory;
+    state->files_recursive = true;
+    state->files_descending = false;
+    state->text_revision++;
     update_file_index(state, state->path);
+    clamp_file_index(state);
 
     char message[96];
     snprintf(message, sizeof(message), "Opened %zu image(s) from folder",
@@ -878,10 +963,16 @@ static bool start_async_load(ww_app_state *state, const char *path)
     }
 
     ww_load_task *task = calloc(1, sizeof(*task));
-    if (!task) return false;
+    if (!task) {
+        set_status(state, "Out of memory");
+        state->dirty = true;
+        return false;
+    }
     task->path = duplicate_string(path);
     if (!task->path) {
         free(task);
+        set_status(state, "Out of memory");
+        state->dirty = true;
         return false;
     }
 
@@ -890,6 +981,8 @@ static bool start_async_load(ww_app_state *state, const char *path)
     if (!thread) {
         free(task->path);
         free(task);
+        set_status(state, "Could not start image loading");
+        state->dirty = true;
         return false;
     }
 
@@ -916,13 +1009,17 @@ void ww_app_poll_load(ww_app_state *state)
     if (task->error != WW_OK) {
         fprintf(stderr, "failed to load %s: %s\n", task->path,
                 ww_error_string(task->error));
+        set_status(state, ww_error_string(task->error));
         ww_image_free(task->image);
     } else if (state->annotations.dirty) {
         fprintf(stderr,
                 "annotations changed during load; keeping current image\n");
+        set_status(state,
+                   "Annotations changed during load — kept current image");
         ww_image_free(task->image);
     } else if (!apply_loaded_image(state, task->image, task->path, true)) {
         ww_image_free(task->image);
+        set_status(state, "Could not apply the loaded image");
     }
 
     free(task->path);
@@ -1083,6 +1180,7 @@ bool ww_app_replay_record(ww_app_state *state, size_t index)
         state->frame_index = record->frame;
         compute_frame_stats(state);
     }
+    state->cursor_valid = false;
 
     state->interaction.roi = record->rect;
     state->interaction.roi_active = false;
@@ -1138,24 +1236,110 @@ bool ww_app_switch_frame(ww_app_state *state, int delta)
     return true;
 }
 
-bool ww_app_switch_image(ww_app_state *state, int delta)
+const char *ww_app_file_label(const ww_app_state *state, size_t index)
 {
-    if (!state || state->file_count == 0) return false;
-    if (state->loading) {
-        fprintf(stderr, "image load already in progress\n");
-        return false;
+    if (!state || index >= state->file_count || !state->files[index]) return "";
+    const char *path = state->files[index];
+    if (state->files_recursive && state->directory) {
+        size_t length = strlen(state->directory);
+        if (length > 0 && !strncmp(path, state->directory, length)) {
+            const char *rest = path + length;
+            if (*rest == '/') return rest + 1;
+        }
     }
-    if (state->annotations.dirty) {
-        fprintf(stderr,
-                "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
+    return base_name(path);
+}
+
+static void sort_state_files(ww_app_state *state)
+{
+    if (state->file_count > 1) {
+        qsort(state->files, state->file_count, sizeof(char *), compare_paths);
+        if (state->files_descending) {
+            for (size_t i = 0; i < state->file_count / 2; ++i) {
+                char *swap = state->files[i];
+                state->files[i] = state->files[state->file_count - 1 - i];
+                state->files[state->file_count - 1 - i] = swap;
+            }
+        }
+    }
+    update_file_index(state, state->path);
+    clamp_file_index(state);
+}
+
+void ww_app_toggle_image_sort(ww_app_state *state)
+{
+    if (!state || state->file_count <= 1) return;
+    state->files_descending = !state->files_descending;
+    sort_state_files(state);
+    set_status(state, state->files_descending ? "Images sorted Z-A"
+                                              : "Images sorted A-Z");
+    state->text_revision++;
+    state->dirty = true;
+}
+
+bool ww_app_refresh_image_list(ww_app_state *state)
+{
+    if (!state || !state->directory) {
+        if (state) {
+            set_status(state, "No folder to refresh");
+            state->dirty = true;
+        }
         return false;
     }
 
+    file_list list;
+    bool has_list = state->files_recursive
+        ? collect_images_recursive(state->directory, &list)
+        : collect_images(state->directory, &list);
+    if (!has_list) {
+        set_status(state, "No DICOM/TIFF images found in the current folder");
+        state->dirty = true;
+        return false;
+    }
+
+    for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
+    free(state->files);
+    state->files = list.items;
+    state->file_count = list.count;
+    sort_state_files(state);
+
+    char message[96];
+    snprintf(message, sizeof(message), "Images refreshed: %zu file(s)",
+             state->file_count);
+    set_status(state, message);
+    state->text_revision++;
+    state->dirty = true;
+    return true;
+}
+
+bool ww_app_switch_to_image(ww_app_state *state, size_t index)
+{
+    if (!state || index >= state->file_count) return false;
+    if (state->loading) {
+        set_status(state, "Image load already in progress");
+        fprintf(stderr, "image load already in progress\n");
+        state->dirty = true;
+        return false;
+    }
+    if (state->annotations.dirty) {
+        set_status(state,
+                   "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
+        fprintf(stderr,
+                "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
+        state->dirty = true;
+        return false;
+    }
+    if (index == state->file_index && state->image) return false;
+    return start_async_load(state, state->files[index]);
+}
+
+bool ww_app_switch_image(ww_app_state *state, int delta)
+{
+    if (!state || state->file_count == 0) return false;
     int64_t count = (int64_t)state->file_count;
     int64_t index = ((int64_t)state->file_index + delta) % count;
     if (index < 0) index += count;
-    if ((size_t)index == state->file_index) return false;
-    return start_async_load(state, state->files[index]);
+    return ww_app_switch_to_image(state, (size_t)index);
 }
 
 static void free_state(ww_app_state *state)
@@ -1248,10 +1432,10 @@ int ww_app_run(const char *path)
     state.cache = ww_cache_create(4, 512u * 1024u * 1024u);
     if (!state.cache) fprintf(stderr, "image cache unavailable; loading each file\n");
     ww_annotations_init(&state.annotations);
-    state.font = ww_font_create_default(renderer, 16.0f);
     if (!ww_ui_init(window, renderer)) {
         fprintf(stderr, "Nuklear UI init failed: %s\n", SDL_GetError());
     }
+    ww_app_sync_ui_scale(&state);
 
     ww_error error = ww_cpu_renderer_create(renderer, &state.cpu_renderer);
     if (error != WW_OK) {
@@ -1296,12 +1480,15 @@ int ww_app_run(const char *path)
         }
 
         ww_ui_input_end();
+        ww_app_sync_ui_scale(&state);
         ww_app_poll_load(&state);
         ww_app_poll_dialog(&state);
         if (ww_ui_build(&state)) state.dirty = true;
         if (state.dirty || needs_render) {
             ww_app_render(&state);
             needs_render = false;
+        } else {
+            ww_ui_discard_frame();
         }
     }
 

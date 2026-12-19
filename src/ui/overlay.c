@@ -5,14 +5,89 @@
 #include <SDL3/SDL.h>
 
 #include "app.h"
+#include "nuklear_ui.h"
 
-static void draw_line(SDL_Renderer *renderer, float x, float y,
-                      const char *text)
+#define WW_OVERLAY_MAX_LINES 24
+
+typedef struct {
+    char  lines[WW_OVERLAY_MAX_LINES][512];
+    int   count;
+    float max_width;
+    float step;
+    float x;
+    float y;
+} overlay_text;
+
+static float overlay_scale(const ww_app_state *state)
 {
+    return state->ui_scale > 0.0f ? state->ui_scale : 1.0f;
+}
+
+static float overlay_font_height(const ww_app_state *state)
+{
+    return state->font ? ww_font_height(state->font) : 8.0f;
+}
+
+static float overlay_text_width(const ww_app_state *state, const char *text)
+{
+    if (state->font) return ww_font_text_width(state->font, text);
+    return (float)strlen(text) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+}
+
+static void overlay_text_add(overlay_text *block, const ww_app_state *state,
+                             const char *text)
+{
+    if (!block || block->count >= WW_OVERLAY_MAX_LINES) return;
+    snprintf(block->lines[block->count], sizeof(block->lines[0]), "%s", text);
+    ++block->count;
+
+    float width = overlay_text_width(state, block->lines[block->count - 1]);
+    if (width > block->max_width) block->max_width = width;
+}
+
+/* 使用 stb_truetype 的 CJK 字体绘制 HUD；缺字体时退回 SDL 调试字体。 */
+static void overlay_draw_text(const ww_app_state *state, float x, float y,
+                              const char *text)
+{
+    SDL_Renderer *renderer = state->renderer;
+    if (state->font && ww_font_can_render(state->font, text)) {
+        float scale = overlay_scale(state);
+        SDL_Color shadow = { 0, 0, 0, 255 };
+        SDL_Color color = { 255, 255, 255, 255 };
+        ww_font_draw(state->font, text, x + 1.5f * scale, y + 1.5f * scale,
+                     shadow);
+        ww_font_draw(state->font, text, x, y, color);
+        return;
+    }
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderDebugText(renderer, x + 1.0f, y + 1.0f, text);
     SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
     SDL_RenderDebugText(renderer, x, y, text);
+}
+
+static void overlay_draw_text_block(const ww_app_state *state,
+                                    const overlay_text *block)
+{
+    if (block->count == 0) return;
+
+    SDL_Renderer *renderer = state->renderer;
+    float scale = overlay_scale(state);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 150);
+    SDL_FRect background = {
+        block->x - 4.0f * scale,
+        block->y - 4.0f * scale,
+        block->max_width + 8.0f * scale,
+        (float)block->count * block->step + 5.0f * scale,
+    };
+    SDL_RenderFillRect(renderer, &background);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+
+    float y = block->y;
+    for (int i = 0; i < block->count; ++i) {
+        overlay_draw_text(state, block->x, y, block->lines[i]);
+        y += block->step;
+    }
 }
 
 static void draw_dashed_line(SDL_Renderer *renderer, double x1, double y1,
@@ -145,7 +220,8 @@ static void draw_annotations(SDL_Renderer *renderer, const ww_app_state *state)
             double iy = 0.0;
             annotation_vertex(shape, 0, &ix, &iy);
             project_point(state, ix, iy, &x, &y);
-            SDL_FRect marker = { x - 3.0f, y - 3.0f, 6.0f, 6.0f };
+            float half = 3.0f * overlay_scale(state);
+            SDL_FRect marker = { x - half, y - half, 2.0f * half, 2.0f * half };
             SDL_RenderFillRect(renderer, &marker);
         } else {
             for (int32_t v = 0; v < vertex_count; ++v) {
@@ -170,6 +246,7 @@ static void draw_annotations(SDL_Renderer *renderer, const ww_app_state *state)
 
         if (selected) {
             SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
+            float half = 3.0f * overlay_scale(state);
             for (int32_t v = 0; v < vertex_count; ++v) {
                 double ix = 0.0;
                 double iy = 0.0;
@@ -177,7 +254,8 @@ static void draw_annotations(SDL_Renderer *renderer, const ww_app_state *state)
                 float y = 0.0f;
                 annotation_vertex(shape, v, &ix, &iy);
                 project_point(state, ix, iy, &x, &y);
-                SDL_FRect handle = { x - 3.0f, y - 3.0f, 6.0f, 6.0f };
+                SDL_FRect handle = { x - half, y - half, 2.0f * half,
+                                     2.0f * half };
                 SDL_RenderFillRect(renderer, &handle);
             }
         }
@@ -194,10 +272,11 @@ static void draw_annotations(SDL_Renderer *renderer, const ww_app_state *state)
                 SDL_Color shadow = { 0, 0, 0, 255 };
                 SDL_Color color = { (Uint8)red, (Uint8)green, (Uint8)blue,
                                     255 };
-                ww_font_draw(state->font, shape->label, x + 5.0f, y + 5.0f,
-                             shadow);
-                ww_font_draw(state->font, shape->label, x + 4.0f, y + 4.0f,
-                             color);
+                float offset = 4.0f * overlay_scale(state);
+                ww_font_draw(state->font, shape->label, x + offset + 1.0f,
+                             y + offset + 1.0f, shadow);
+                ww_font_draw(state->font, shape->label, x + offset,
+                             y + offset, color);
             } else {
                 char text[128];
                 if (ascii_label(shape->label)) {
@@ -267,30 +346,48 @@ static void draw_histogram(SDL_Renderer *renderer, const ww_app_state *state)
     const ww_histogram *histogram = &state->histogram_view;
     if (histogram->peak == 0) return;
 
-    int window_width = 0;
-    int window_height = 0;
-    SDL_GetWindowSizeInPixels(state->window, &window_width, &window_height);
+    SDL_FRect panel;
+    if (!ww_ui_histogram_bounds(&panel)) return;
 
-    const float panel_width = 256.0f;
-    const float panel_height = 72.0f;
-    const float x0 = 8.0f;
-    const float y0 = (float)window_height - panel_height - 8.0f;
+    float scale = overlay_scale(state);
+    float header = ww_ui_histogram_header_height();
+    if (header > panel.h * 0.5f) header = panel.h * 0.5f;
+    float inset = 2.0f * scale;
+    float x0 = panel.x + inset;
+    float plot_width = panel.w - 2.0f * inset;
+    float y0 = panel.y + header + inset;
+    float plot_height = panel.h - header - 2.0f * inset;
+    if (plot_width <= 1.0f || plot_height <= 1.0f) return;
 
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 170);
-    SDL_FRect background = { x0, y0, panel_width, panel_height };
-    SDL_RenderFillRect(renderer, &background);
+    SDL_SetRenderDrawColor(renderer, 16, 20, 24, 235);
+    SDL_RenderFillRect(renderer, &panel);
+    SDL_SetRenderDrawColor(renderer, 110, 120, 130, 255);
+    SDL_RenderRect(renderer, &panel);
 
+    SDL_FRect head = { panel.x, panel.y, panel.w, header };
+    SDL_SetRenderDrawColor(renderer, 42, 48, 56, 245);
+    SDL_RenderFillRect(renderer, &head);
+
+    float font_height = overlay_font_height(state);
+    float title_y = panel.y + fmaxf(0.0f, (header - font_height) * 0.5f);
+    overlay_draw_text(state, panel.x + 6.0f * scale, title_y, "Histogram");
+    const char *hint = "drag";
+    float hint_width = overlay_text_width(state, hint);
+    overlay_draw_text(state, panel.x + panel.w - hint_width - 6.0f * scale,
+                      title_y, hint);
+
+    float bar_width = plot_width / 256.0f;
     SDL_SetRenderDrawColor(renderer, 180, 180, 180, 255);
     for (int i = 0; i < 256; ++i) {
         double ratio = sqrt((double)histogram->bins[i] /
                             (double)histogram->peak);
-        float height = (float)(ratio * (panel_height - 2.0));
+        float height = (float)(ratio * plot_height);
         if (height <= 0.0f) continue;
         SDL_FRect bar = {
-            x0 + (float)i,
-            y0 + panel_height - 1.0f - height,
-            1.0f,
+            x0 + (float)i * bar_width,
+            y0 + plot_height - height,
+            fmaxf(bar_width, 1.0f),
             height,
         };
         SDL_RenderFillRect(renderer, &bar);
@@ -303,29 +400,30 @@ static void draw_histogram(SDL_Renderer *renderer, const ww_app_state *state)
 
     SDL_SetRenderDrawColor(renderer, 120, 200, 255, 255);
     SDL_RenderLine(renderer,
-                   (float)histogram_x(histogram, lower, x0, panel_width), y0,
-                   (float)histogram_x(histogram, lower, x0, panel_width),
-                   y0 + panel_height);
+                   (float)histogram_x(histogram, lower, x0, plot_width), y0,
+                   (float)histogram_x(histogram, lower, x0, plot_width),
+                   y0 + plot_height);
     SDL_RenderLine(renderer,
-                   (float)histogram_x(histogram, upper, x0, panel_width), y0,
-                   (float)histogram_x(histogram, upper, x0, panel_width),
-                   y0 + panel_height);
+                   (float)histogram_x(histogram, upper, x0, plot_width), y0,
+                   (float)histogram_x(histogram, upper, x0, plot_width),
+                   y0 + plot_height);
 
     SDL_SetRenderDrawColor(renderer, 230, 210, 90, 255);
     SDL_RenderLine(renderer,
                    (float)histogram_x(histogram, state->stats.p1, x0,
-                                      panel_width),
+                                      plot_width),
                    y0,
                    (float)histogram_x(histogram, state->stats.p1, x0,
-                                      panel_width),
-                   y0 + panel_height);
+                                      plot_width),
+                   y0 + plot_height);
     SDL_RenderLine(renderer,
                    (float)histogram_x(histogram, state->stats.p99, x0,
-                                      panel_width),
+                                      plot_width),
                    y0,
                    (float)histogram_x(histogram, state->stats.p99, x0,
-                                      panel_width),
-                   y0 + panel_height);
+                                      plot_width),
+                   y0 + plot_height);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 }
 
 void ww_overlay_draw(const ww_app_state *state)
@@ -334,19 +432,24 @@ void ww_overlay_draw(const ww_app_state *state)
 
     SDL_Renderer *renderer = state->renderer;
     const ww_image *image = state->image;
+    float scale = overlay_scale(state);
     char line[512];
-    float y = 8.0f;
-    const float step = 10.0f;
 
     draw_annotations(renderer, state);
     draw_roi(renderer, state);
     draw_histogram(renderer, state);
 
+    overlay_text block;
+    memset(&block, 0, sizeof(block));
+    block.step = overlay_font_height(state) + 3.0f * scale;
+    /* 默认避开左上角的图像列表面板。 */
+    block.x = 300.0f * scale;
+    block.y = 8.0f * scale;
+
     char display[512];
     snprintf(line, sizeof(line), "%s",
              ww_app_display_name(state, display, sizeof(display)));
-    draw_line(renderer, 8.0f, y, line);
-    y += step;
+    overlay_text_add(&block, state, line);
 
     char frame[32] = "";
     if (image->frames > 1) {
@@ -356,8 +459,7 @@ void ww_overlay_draw(const ww_app_state *state)
     snprintf(line, sizeof(line), "%ux%u  %u-bit%s  zoom %.1f%%", image->width,
              image->height, image->bits_stored, frame,
              state->view.scale * 100.0);
-    draw_line(renderer, 8.0f, y, line);
-    y += step;
+    overlay_text_add(&block, state, line);
 
     double level = ww_scale_to_modality(&image->scale,
                                         state->window_setting.level);
@@ -365,23 +467,20 @@ void ww_overlay_draw(const ww_app_state *state)
                                               state->window_setting.width);
     snprintf(line, sizeof(line), "L %.1f  W %.1f%s", level, width,
              state->interaction.roi_windowed ? "  [ROI]" : "");
-    draw_line(renderer, 8.0f, y, line);
-    y += step;
+    overlay_text_add(&block, state, line);
 
     if (state->interaction.roi_done || state->interaction.roi_active) {
         snprintf(line, sizeof(line), "ROI %.0f,%.0f %.0fx%.0f%s",
                  state->interaction.roi.x, state->interaction.roi.y,
                  state->interaction.roi.width, state->interaction.roi.height,
                  state->interaction.roi_active ? "  (dragging)" : "");
-        draw_line(renderer, 8.0f, y, line);
-        y += step;
+        overlay_text_add(&block, state, line);
     }
 
     if (state->record_count > 0) {
         snprintf(line, sizeof(line), "ROI records %zu  Ctrl+1..9 replay",
                  state->record_count);
-        draw_line(renderer, 8.0f, y, line);
-        y += step;
+        overlay_text_add(&block, state, line);
     }
 
     if (state->annotations.count > 0) {
@@ -390,50 +489,41 @@ void ww_overlay_draw(const ww_app_state *state)
                  state->annotations.edit_mode ? "EDIT" : "view",
                  state->annotations.selected_index,
                  state->annotations.dirty ? "  dirty" : "");
-        draw_line(renderer, 8.0f, y, line);
-        y += step;
+        overlay_text_add(&block, state, line);
     }
 
     if (state->label_editing) {
         snprintf(line, sizeof(line), "label: %s_", state->label_edit_buffer);
-        draw_line(renderer, 8.0f, y, line);
-        y += step;
+        overlay_text_add(&block, state, line);
     }
 
-    if (state->loading) {
-        draw_line(renderer, 8.0f, y, "loading image...");
-        y += step;
-    }
+    if (state->loading) overlay_text_add(&block, state, "loading image...");
 
     if (state->cursor_valid) {
         double modality = ww_scale_to_modality(&image->scale,
                                                (double)state->cursor_value);
         uint8_t gray = state->lut[state->cursor_value];
-        snprintf(line, sizeof(line), "pixel %d,%d  storage %u  value %.1f  gray %u",
+        snprintf(line, sizeof(line),
+                 "pixel %d,%d  storage %u  value %.1f  gray %u",
                  (int)state->cursor_image_x, (int)state->cursor_image_y,
                  (unsigned)state->cursor_value, modality, (unsigned)gray);
-        draw_line(renderer, 8.0f, y, line);
-        y += step;
+        overlay_text_add(&block, state, line);
     }
 
-    draw_line(renderer, 8.0f, y,
-              "left-drag ROI  Shift+left window  Shift+A ROI auto  A auto  0 reset");
-    y += step;
-    draw_line(renderer, 8.0f, y,
-              "Enter record  Ctrl+E export  Ctrl+I import  Ctrl+1..9 replay  [ ] prev/next");
-    y += step;
-    draw_line(renderer, 8.0f, y,
-              "wheel zoom  Ctrl+wheel width  Shift+wheel level  right-drag pan  Q quit");
-    y += step;
-    draw_line(renderer, 8.0f, y,
-              "E annotate  O show  T labels  X hide  Del delete  F2 label  Ctrl+Z undo");
-    y += step;
-    draw_line(renderer, 8.0f, y,
-              "Ctrl+S save annotations  Ctrl+D discard changes");
-    y += step;
-    draw_line(renderer, 8.0f, y,
-              "1-6 presets  I invert  F fit  R rotate  H/V flip  Esc cancel/clear ROI");
-    y += step;
-    draw_line(renderer, 8.0f, y,
-              "Ctrl+O open image  Ctrl+Shift+O folder  drop file to open");
+    overlay_text_add(&block, state,
+                     "Drag: ROI   Shift+drag: window   Right-drag: pan   "
+                     "Wheel: zoom");
+    overlay_text_add(&block, state,
+                     "A auto  0 reset  W DICOM W/L  I invert  F fit  "
+                     "R rotate  H/V flip  1-6 presets");
+    overlay_text_add(&block, state,
+                     "Enter record  [ ] image  , . frame  Home/End first/last  "
+                     "E annotate  F2 label  Del delete");
+    overlay_text_add(&block, state,
+                     "Ctrl+Z undo  Ctrl+S save  Ctrl+D discard  Ctrl+O open  "
+                     "Ctrl+Shift+O folder  Q quit");
+    overlay_text_add(&block, state,
+                     "Drag panel title bars to move; double-click to snap back.");
+
+    overlay_draw_text_block(state, &block);
 }

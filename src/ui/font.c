@@ -17,6 +17,18 @@ typedef struct {
     float    advance;
 } ww_glyph;
 
+static const char *const k_system_font_paths[] = {
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+    NULL,
+};
+
 struct ww_font {
     SDL_Renderer  *renderer;
     unsigned char *data;
@@ -159,21 +171,21 @@ static ww_font *font_create_path(SDL_Renderer *renderer, const char *path,
 
 ww_font *ww_font_create_default(SDL_Renderer *renderer, float pixel_size)
 {
-    static const char *paths[] = {
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        NULL,
-    };
-
-    for (size_t i = 0; paths[i]; ++i) {
-        ww_font *font = font_create_path(renderer, paths[i], pixel_size);
+    for (size_t i = 0; k_system_font_paths[i]; ++i) {
+        ww_font *font =
+            font_create_path(renderer, k_system_font_paths[i], pixel_size);
         if (font) return font;
+    }
+    return NULL;
+}
+
+const char *ww_font_default_path(void)
+{
+    for (size_t i = 0; k_system_font_paths[i]; ++i) {
+        FILE *file = ww_fopen_utf8(k_system_font_paths[i], "rb");
+        if (!file) continue;
+        fclose(file);
+        return k_system_font_paths[i];
     }
     return NULL;
 }
@@ -375,4 +387,18 @@ float ww_font_height(const ww_font *font)
 {
     if (!font) return 0.0f;
     return (font->ascent - font->descent + font->line_gap);
+}
+
+float ww_font_text_width(const ww_font *font, const char *text)
+{
+    if (!font || !text) return 0.0f;
+    float width = 0.0f;
+    while (*text) {
+        uint32_t codepoint = utf8_next(&text);
+        if (codepoint == 0) break;
+        ww_glyph *glyph = find_glyph(font, codepoint);
+        if (!glyph) glyph = find_glyph(font, 0xFFFD);
+        if (glyph) width += glyph->advance;
+    }
+    return width;
 }

@@ -33,6 +33,12 @@ typedef struct {
     bool           monochrome1;
     bool           owned;
     ww_value_exclusion exclusion;
+
+    /* DICOM 文件自带窗值（模态域）与 VOI LUT 函数；TIFF 全为 0。 */
+    int            window_count;
+    double         window_centers[4];
+    double         window_widths[4];
+    bool           voi_sigmoid;
 } ww_image;
 
 void   ww_image_free(ww_image *image);

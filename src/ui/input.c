@@ -269,6 +269,9 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
     switch (event->type) {
     case SDL_EVENT_QUIT:
         if (state->annotations.dirty) {
+            snprintf(state->status, sizeof(state->status),
+                     "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
+            state->dirty = true;
             fprintf(stderr,
                     "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
             return true;
@@ -324,6 +327,9 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
 
         if (key == SDLK_Q) {
             if (state->annotations.dirty) {
+                snprintf(state->status, sizeof(state->status),
+                         "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
+                state->dirty = true;
                 fprintf(stderr,
                         "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
             } else {
@@ -372,6 +378,20 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             ww_app_switch_image(state, -1);
             break;
         case SDLK_RIGHTBRACKET:
+            ww_app_switch_image(state, 1);
+            break;
+        case SDLK_HOME:
+            if (state->file_count > 0) ww_app_switch_to_image(state, 0);
+            break;
+        case SDLK_END:
+            if (state->file_count > 0) {
+                ww_app_switch_to_image(state, state->file_count - 1);
+            }
+            break;
+        case SDLK_PAGEUP:
+            ww_app_switch_image(state, -1);
+            break;
+        case SDLK_PAGEDOWN:
             ww_app_switch_image(state, 1);
             break;
         case SDLK_COMMA:
@@ -548,6 +568,9 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         case SDLK_V:
             state->view.flip_vertical = !state->view.flip_vertical;
             state->dirty = true;
+            break;
+        case SDLK_W:
+            if (!control) ww_app_cycle_dicom_window(state);
             break;
         case SDLK_LEFT:
             if (state->image) {

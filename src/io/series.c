@@ -20,6 +20,18 @@ static int32_t storage_value(int32_t value, bool is_signed, uint32_t bits)
     return value + (int32_t)(1u << (bits - 1));
 }
 
+static bool equals_ignore_case(const char *left, const char *right)
+{
+    while (*left && *right) {
+        unsigned char a = (unsigned char)*left++;
+        unsigned char b = (unsigned char)*right++;
+        if (a >= 'a' && a <= 'z') a = (unsigned char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (unsigned char)(b - 'a' + 'A');
+        if (a != b) return false;
+    }
+    return *left == 0 && *right == 0;
+}
+
 ww_error ww_dicom_load_image(const char *utf8_path, ww_image **out)
 {
     if (!utf8_path || !out) return WW_ERR_IO;
@@ -68,6 +80,12 @@ ww_error ww_dicom_load_image(const char *utf8_path, ww_image **out)
     image->monochrome1 = !strcmp(meta.photometric, "MONOCHROME1");
     image->owned = true;
     image->exclusion.enabled = false;
+    image->window_count = meta.window_count > 4 ? 4 : meta.window_count;
+    for (int i = 0; i < image->window_count; ++i) {
+        image->window_centers[i] = meta.window_centers[i];
+        image->window_widths[i] = meta.window_widths[i];
+    }
+    image->voi_sigmoid = equals_ignore_case(meta.voi_lut_function, "SIGMOID");
 
     if (meta.has_padding) {
         double low = (double)storage_value(meta.padding_value,

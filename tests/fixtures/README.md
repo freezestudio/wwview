@@ -8,6 +8,16 @@
 - `multiframe_rle.dcm`：同一数据的 RLE Lossless 版本
 - `test_dicom` 校验两帧像素值与 RLE 解码结果
 
+`tests/test_dicom.c` 还会在测试临时目录（`WW_TEST_TMP_DIR`，默认构建目录）运行时生成最小的合成 DICOM 夹具并立即校验：
+
+- `bits12_signed.dcm`：12 位有符号规范化（掩码/符号扩展/存储偏移）
+- `monochrome1.dcm`：MONOCHROME1 LUT 反相
+- `padding.dcm`：PixelPaddingValue + PixelPaddingRangeLimit 排除区间
+- `multi_window.dcm`：多值 WindowCenter/Width（`100\300` / `50\400`）与 `VOILUTFunction=SIGMOID`
+- `unsupported_jpeg.dcm` / `unsupported_deflated.dcm`：返回 `WW_ERR_UNSUPPORTED`
+
+这些合成文件无需入库；`multiframe*.dcm` 因包含 RLE 编码数据仍作为固定夹具提交。
+
 ## 目录约定
 
 - `tests/fixtures/`：输入样本，允许提交 `.dcm`、`.tif`、`.json`（`.gitignore` 已放行）。
@@ -36,15 +46,9 @@ dcmconv +tb input_implicit.dcm explicit_be.dcm
 dcmcrle input_uncompressed.dcm rle.dcm
 ```
 
-### pydicom 合成样本
+### 合成样本
 
-建议生成以下最小文件（8×8 或 16×16 即可）：
-
-- `bits12_signed.dcm`：`BitsAllocated=16`、`BitsStored=12`、`PixelRepresentation=1`
-- `monochrome1.dcm`：`PhotometricInterpretation=MONOCHROME1`
-- `padding.dcm`：`PixelPaddingValue=0`、`PixelPaddingRangeLimit=0`
-- `multiframe.dcm`：`NumberOfFrames=2`
-- `unsupported_jpeg.dcm`：传输语法设为 JPEG Baseline，仅验证返回 `WW_ERR_UNSUPPORTED`
+上述 `test_dicom` 运行时合成夹具已覆盖最小样本，无需 pydicom 或 DCMTK 即可离线验证。若需要人工检查，可用 pydicom/DCMTK 生成等价文件与 `tests/test_dicom.c` 中的构造比对。
 
 ## TIFF
 
