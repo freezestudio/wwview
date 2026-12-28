@@ -56,6 +56,8 @@ void ww_annotations_free(ww_annotations *annotations);
 ww_error ww_annotations_load(ww_annotations *annotations,
                              const char *image_path);
 ww_error ww_annotations_save(ww_annotations *annotations);
+ww_error ww_annotations_save_as(ww_annotations *annotations,
+                                const char *target_path);
 
 void ww_annotation_select(ww_annotations *annotations, int32_t index);
 ww_annotation_hit ww_annotation_hit_test(const ww_annotations *annotations,

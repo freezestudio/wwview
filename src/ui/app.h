@@ -13,6 +13,15 @@
 typedef struct ww_load_task ww_load_task;
 typedef struct ww_cache ww_cache;
 
+typedef enum {
+    WW_PENDING_NONE = 0,
+    WW_PENDING_QUIT,
+    WW_PENDING_OPEN_IMAGE,
+    WW_PENDING_OPEN_DIRECTORY,
+    WW_PENDING_SWITCH_IMAGE,
+    WW_PENDING_REPLAY_RECORD
+} ww_pending_action;
+
 typedef struct ww_app_state {
     SDL_Window       *window;
     SDL_Renderer     *renderer;
@@ -32,6 +41,7 @@ typedef struct ww_app_state {
     ww_voi_mode       voi_mode;
     int               dicom_window_index;
     bool              invert;
+    bool              linear_filter;
     float             ui_scale;
     float             applied_ui_scale;
 
@@ -65,6 +75,10 @@ typedef struct ww_app_state {
     ww_load_task     *load_task;
     bool              loading;
 
+    ww_pending_action pending_action;
+    char             *pending_path;
+    size_t            pending_index;
+
     bool              running;
     bool              dirty;
     bool              fit_to_window;
@@ -96,6 +110,14 @@ bool ww_app_open_image(ww_app_state *state, const char *path);
 bool ww_app_open_directory(ww_app_state *state, const char *path);
 bool ww_app_open_file_dialog(ww_app_state *state);
 bool ww_app_open_folder_dialog(ww_app_state *state);
+bool ww_app_open_save_dialog(ww_app_state *state);
+bool ww_app_save_annotations_as(ww_app_state *state, const char *path);
+void ww_app_reload_annotations(ww_app_state *state);
+bool ww_app_request_quit(ww_app_state *state);
+bool ww_app_has_pending(const ww_app_state *state);
+void ww_app_pending_save(ww_app_state *state);
+void ww_app_pending_discard(ww_app_state *state);
+void ww_app_pending_cancel(ww_app_state *state);
 void ww_app_poll_dialog(ww_app_state *state);
 bool ww_app_record_roi(ww_app_state *state);
 bool ww_app_replay_record(ww_app_state *state, size_t index);

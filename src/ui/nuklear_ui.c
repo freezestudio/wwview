@@ -61,6 +61,7 @@ static int dragged_panel = -1;
 static float drag_offset_x;
 static float drag_offset_y;
 static bool layout_dirty;
+static bool modal_active;
 
 /* 合并到 Nuklear 字体图集里的 CJK 码点区间（静态，供 atlas 配置引用）。 */
 static nk_rune *font_cjk_ranges;
@@ -485,6 +486,10 @@ static void reset_panel_position(int index)
 
 static void begin_panel_drag(float x, float y, Uint8 clicks)
 {
+    if (modal_active) {
+        dragged_panel = -1;
+        return;
+    }
     int target = panel_drag_target(x, y);
     if (target < 0) {
         dragged_panel = -1;
@@ -686,8 +691,10 @@ static bool build_control_panel(ww_app_state *state)
 {
     bool changed = false;
     const SDL_FRect rect = panels[WW_UI_PANEL_CONTROL].rect;
+    nk_flags flags = NK_WINDOW_BORDER | NK_WINDOW_TITLE;
+    if (modal_active) flags |= NK_WINDOW_ROM;
     if (!nk_begin(&ctx, "wwview", nk_rect(rect.x, rect.y, rect.w, rect.h),
-                  NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+                  flags)) {
         return changed;
     }
 
@@ -883,6 +890,13 @@ static bool build_control_panel(ww_app_state *state)
         changed = true;
     }
 
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    int linear = state->linear_filter ? 1 : 0;
+    if (nk_checkbox_label(&ctx, "Linear filter (L)", &linear)) {
+        state->linear_filter = linear != 0;
+        changed = true;
+    }
+
     nk_layout_row_dynamic(&ctx, button_row_height(), 2);
     if (nk_button_label(&ctx, "Record ROI")) {
         ww_app_record_roi(state);
@@ -982,7 +996,7 @@ static bool build_control_panel(ww_app_state *state)
 
     if (state->annotations.count > 0 || state->annotations.source_path ||
         state->annotations.dirty) {
-        nk_layout_row_dynamic(&ctx, button_row_height(), 1);
+        nk_layout_row_dynamic(&ctx, button_row_height(), 2);
         if (nk_button_label(&ctx, "Save annotations")) {
             ww_error error = ww_annotations_save(&state->annotations);
             if (error != WW_OK) {
@@ -992,6 +1006,9 @@ static bool build_control_panel(ww_app_state *state)
                         ww_error_string(error));
             }
             changed = true;
+        }
+        if (nk_button_label(&ctx, "Save as...")) {
+            if (ww_app_open_save_dialog(state)) changed = true;
         }
     }
 
@@ -1012,8 +1029,10 @@ static bool build_images_panel(ww_app_state *state)
 {
     bool changed = false;
     const SDL_FRect rect = panels[WW_UI_PANEL_IMAGES].rect;
+    nk_flags flags = NK_WINDOW_BORDER | NK_WINDOW_TITLE;
+    if (modal_active) flags |= NK_WINDOW_ROM;
     if (!nk_begin(&ctx, "Images", nk_rect(rect.x, rect.y, rect.w, rect.h),
-                  NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+                  flags)) {
         return changed;
     }
 
@@ -1119,9 +1138,56 @@ static bool build_images_panel(ww_app_state *state)
     return changed;
 }
 
+static bool build_pending_dialog(ww_app_state *state)
+{
+    if (!state || state->pending_action == WW_PENDING_NONE) return false;
+
+    bool changed = false;
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSizeInPixels(ui_window, &width, &height);
+    float modal_width = fminf(420.0f * ui_scale,
+                              (float)width - 24.0f * ui_scale);
+    if (modal_width < 160.0f * ui_scale) modal_width = (float)width;
+    float modal_height = 176.0f * ui_scale;
+    float modal_x = ((float)width - modal_width) * 0.5f;
+    float modal_y = ((float)height - modal_height) * 0.5f;
+    if (modal_x < 0.0f) modal_x = 0.0f;
+    if (modal_y < 0.0f) modal_y = 0.0f;
+
+    if (!nk_begin(&ctx, "Unsaved annotations",
+                  nk_rect(modal_x, modal_y, modal_width, modal_height),
+                  NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+        return changed;
+    }
+    nk_layout_row_dynamic(&ctx, label_row_height(), 1);
+    nk_label(&ctx,
+             "Save annotation changes before continuing?",
+             NK_TEXT_LEFT);
+    if (state->status[0]) {
+        nk_label(&ctx, state->status, NK_TEXT_LEFT);
+    }
+    nk_layout_row_dynamic(&ctx, button_row_height(), 3);
+    if (nk_button_label(&ctx, "Save")) {
+        ww_app_pending_save(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Discard")) {
+        ww_app_pending_discard(state);
+        changed = true;
+    }
+    if (nk_button_label(&ctx, "Cancel")) {
+        ww_app_pending_cancel(state);
+        changed = true;
+    }
+    nk_end(&ctx);
+    return changed;
+}
+
 bool ww_ui_build(ww_app_state *state)
 {
     if (!initialized || !state) return false;
+    modal_active = state->pending_action != WW_PENDING_NONE;
 
     if (font_rebuild_pending || state->text_revision != font_text_revision) {
         if (!rebuild_ui_fonts(state, ui_scale)) {
@@ -1163,6 +1229,7 @@ bool ww_ui_build(ww_app_state *state)
 
     if (build_control_panel(state)) changed = true;
     if (build_images_panel(state)) changed = true;
+    if (build_pending_dialog(state)) changed = true;
     return changed;
 }
 

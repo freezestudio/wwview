@@ -123,6 +123,21 @@ int main(void)
     check(ww_annotations_load(&annotations, image_path) == WW_OK, "reload");
     check(annotations.count == 3, "three shapes remain");
 
+    printf("6) save as\n");
+    char copy_path[360];
+    snprintf(copy_path, sizeof(copy_path), "%s.copy.json", image_path);
+    check(ww_annotations_save_as(&annotations, copy_path) == WW_OK,
+          "save as ok");
+    check(annotations.source_path &&
+              !strcmp(annotations.source_path, copy_path),
+          "source path updated to save-as target");
+    check(!annotations.dirty, "dirty cleared after save as");
+    char *copy_text = read_text(copy_path);
+    check(copy_text && strstr(copy_text, "\"lesion\"") != NULL,
+          "save-as content written");
+    free(copy_text);
+    ww_remove_utf8(copy_path);
+
     ww_annotations_free(&annotations);
     ww_remove_utf8(json_path);
     ww_remove_utf8(image_path);

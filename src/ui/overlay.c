@@ -516,14 +516,14 @@ void ww_overlay_draw(const ww_app_state *state)
                      "Drag: ROI   Shift+drag: window   Right-drag: pan   "
                      "Wheel: zoom");
     overlay_text_add(&block, state,
-                     "A auto  0 reset  W DICOM W/L  I invert  F fit  "
+                     "A auto  0 reset  W DICOM W/L  I invert  L linear  F fit  "
                      "R rotate  H/V flip  1-6 presets");
     overlay_text_add(&block, state,
                      "Enter record  [ ] image  , . frame  Home/End first/last  "
                      "E annotate  F2 label  Del delete");
     overlay_text_add(&block, state,
-                     "Ctrl+Z undo  Ctrl+S save  Ctrl+D discard  Ctrl+O open  "
-                     "Ctrl+Shift+O folder  Q quit");
+                     "Ctrl+Z undo  Ctrl+S save  Ctrl+Shift+S save as  "
+                     "Ctrl+D discard  Ctrl+O open  Ctrl+Shift+O folder  Q quit");
     overlay_text_add(&block, state,
                      "Drag panel title bars to move; double-click to snap back.");
 

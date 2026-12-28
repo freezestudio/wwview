@@ -10,6 +10,11 @@ static const SDL_DialogFileFilter k_filters[] = {
     { "All files", "*" },
 };
 
+static const SDL_DialogFileFilter k_save_filters[] = {
+    { "labelme JSON (*.json)", "json" },
+    { "All files", "*" },
+};
+
 /* SDL 的对话框回调可能来自其他线程，结果通过互斥量交给主线程。 */
 static SDL_Mutex      *g_lock;
 static bool            g_busy;
@@ -105,6 +110,27 @@ bool ww_dialog_open_file(SDL_Window *window, const char *default_directory)
 bool ww_dialog_open_folder(SDL_Window *window, const char *default_directory)
 {
     return start_dialog(WW_DIALOG_OPEN_FOLDER, window, default_directory, true);
+}
+
+bool ww_dialog_save_file(SDL_Window *window, const char *default_location)
+{
+    if (g_busy || !ensure_lock()) return false;
+
+    char *location = duplicate_string(default_location);
+    SDL_LockMutex(g_lock);
+    free(g_path);
+    g_path = NULL;
+    g_ready = false;
+    g_kind = WW_DIALOG_SAVE_FILE;
+    SDL_UnlockMutex(g_lock);
+    g_busy = true;
+
+    SDL_ShowSaveFileDialog(dialog_callback, NULL, window, k_save_filters,
+                           (int)(sizeof(k_save_filters) /
+                                 sizeof(k_save_filters[0])),
+                           location);
+    free(location);
+    return true;
 }
 
 bool ww_dialog_busy(void)

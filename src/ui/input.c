@@ -266,17 +266,20 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
 {
     if (!state || !event) return true;
 
+    if (state->pending_action != WW_PENDING_NONE) {
+        if (event->type == SDL_EVENT_WINDOW_RESIZED) {
+            if (state->fit_to_window) fit_to_window(state);
+            state->dirty = true;
+        } else if (event->type == SDL_EVENT_KEY_DOWN &&
+                   !event->key.repeat && event->key.key == SDLK_ESCAPE) {
+            ww_app_pending_cancel(state);
+        }
+        return true;
+    }
+
     switch (event->type) {
     case SDL_EVENT_QUIT:
-        if (state->annotations.dirty) {
-            snprintf(state->status, sizeof(state->status),
-                     "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
-            state->dirty = true;
-            fprintf(stderr,
-                    "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
-            return true;
-        }
-        state->running = false;
+        ww_app_request_quit(state);
         return true;
 
     case SDL_EVENT_TEXT_INPUT:
@@ -326,15 +329,7 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         }
 
         if (key == SDLK_Q) {
-            if (state->annotations.dirty) {
-                snprintf(state->status, sizeof(state->status),
-                         "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
-                state->dirty = true;
-                fprintf(stderr,
-                        "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
-            } else {
-                state->running = false;
-            }
+            ww_app_request_quit(state);
             return true;
         }
 
@@ -517,9 +512,11 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             }
             break;
         case SDLK_S:
-            if (control &&
-                (state->annotations.dirty ||
-                 state->annotations.source_path)) {
+            if (control && shift) {
+                if (state->image) ww_app_open_save_dialog(state);
+            } else if (control &&
+                       (state->annotations.dirty ||
+                        state->annotations.source_path)) {
                 ww_error error = ww_annotations_save(&state->annotations);
                 if (error != WW_OK) {
                     snprintf(state->status, sizeof(state->status),
@@ -532,20 +529,7 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             break;
         case SDLK_D:
             if (control && state->path && state->image) {
-                ww_annotations_load(&state->annotations, state->path);
-                if ((state->annotations.image_width != 0 &&
-                     state->annotations.image_width != state->image->width) ||
-                    (state->annotations.image_height != 0 &&
-                     state->annotations.image_height != state->image->height)) {
-                    state->annotations.source_size_mismatch = true;
-                }
-                state->annotations.image_width = state->image->width;
-                state->annotations.image_height = state->image->height;
-                state->annotations.edit_mode = false;
-                ww_app_rebuild_font(state);
-                state->annotation_dragging = false;
-                state->annotation_drag_pushed = false;
-                state->dirty = true;
+                ww_app_reload_annotations(state);
             }
             break;
         case SDLK_DELETE:
@@ -563,6 +547,10 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
                                      state->annotations.selected_index);
                 state->dirty = true;
             }
+            break;
+        case SDLK_L:
+            state->linear_filter = !state->linear_filter;
+            state->dirty = true;
             break;
         case SDLK_F:
             fit_to_window(state);
@@ -587,23 +575,21 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             if (!control) ww_app_cycle_dicom_window(state);
             break;
         case SDLK_LEFT:
-            if (state->image) {
-                adjust_level(state,
-                             -fmax(state->window_setting.width * 0.02, 1.0));
-            }
+        case SDLK_RIGHT: {
+            if (!state->image) break;
+            double ratio = control ? 0.005 : 0.02;
+            double minimum = control ? 0.25 : 1.0;
+            double step = fmax(state->window_setting.width * ratio, minimum);
+            adjust_level(state, key == SDLK_LEFT ? -step : step);
             break;
-        case SDLK_RIGHT:
-            if (state->image) {
-                adjust_level(state,
-                             fmax(state->window_setting.width * 0.02, 1.0));
-            }
-            break;
+        }
         case SDLK_UP:
-            adjust_width(state, 1.05);
+        case SDLK_DOWN: {
+            double factor = pow(1.05, control ? 0.25 : 1.0);
+            if (key == SDLK_DOWN) factor = 1.0 / factor;
+            adjust_width(state, factor);
             break;
-        case SDLK_DOWN:
-            adjust_width(state, 1.0 / 1.05);
-            break;
+        }
         default:
             break;
         }

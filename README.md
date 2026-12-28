@@ -96,10 +96,10 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构
 - **labelme 标注叠加**：自动加载 `foo.tif.json` / `foo.json`；
 - **标注编辑**：`E` 进入编辑模式，左键选择、拖动整体、拖动顶点；`F2` 编辑标签；`Delete` 删除；`X` 单条隐藏；
 - **撤销/重做**：`Ctrl+Z` / `Ctrl+Shift+Z`；
-- **保存**：`Ctrl+S` 原子写回 labelme JSON，保留未知字段；`Ctrl+D` 放弃修改；
+- **保存**：`Ctrl+S` 原子写回 labelme JSON，保留未知字段；`Ctrl+Shift+S` 另存为；`Ctrl+D` 放弃修改；有未保存修改时切换图像/退出弹出保存/放弃/取消提示；
 - **RLE Lossless DICOM 解码**：PackBits 解压、16 位字节平面重组、符号/位深规范化；支持单帧与多帧 BOT 分帧；
 - **多帧播放**：未压缩/RLE 多帧 DICOM，`[`/`]` 切图像、`,`/`.` 切帧，逐帧统计/自动窗；
-- **异步解码**：图像切换在工作线程完成，加载期间 UI 不阻塞；
+- **异步解码**：图像打开与切换在工作线程完成，加载期间 UI 不阻塞；
 - **图像 LRU 缓存**：缓存已解码图像（4 张 / 512 MB 上限），切换或复现记录命中缓存时不再重复解码；当前显示图像由应用持有，不参与淘汰；
 - **CJK 标签字体**：stb_truetype 按标注字符烘焙图集，中文标签和中文文件名正常显示；
 - **高分屏字体与 UI 缩放**：按窗口显示比例（Retina 2x 等）缩放 Nuklear 字号、行高与面板尺寸；HUD 改用 stb_truetype 字体与半透明底板，不再使用 8px SDL 调试字体；标注顶点手柄同步缩放；
@@ -107,7 +107,7 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构
 - **图像列表**：Images 面板列出当前图像列表，点击切换；First/Prev/Next/Last、Refresh 重扫目录、A-Z/Z-A 排序、滚轮滚动、当前项自动滚动可见；`Home`/`End`/`PageUp`/`PageDown` 键盘操作；
 - **Nuklear 控制面板**：窗位/窗宽滑块、自动/重置/适应、6 个预设、反色、标注显示/编辑、ROI 记录与导入导出、帧切换；修复 Nuklear 每帧两次 `nk_clear` 导致窗口状态（列表/面板滚动偏移）丢失的问题；
 - **ROI/标注列表**：点击记录复现，点击标注选中，隐藏/删除选中标注；
-- 滚轮缩放、右键平移、探针、反色、旋转/翻转、适应窗口；
+- 滚轮缩放、右键平移、探针、反色、`L` 双线性插值、`Ctrl+方向键` 精细调窗、旋转/翻转、适应窗口；
 - 目录参数自动选择第一个 DICOM/TIFF。
 
 已用本机数据验证：55 个 Implicit LE DICOM + 6 个大小端 TIFF 全部加载；`dcmconv +te/+tb` 生成的 Explicit LE/BE 统计一致；`dcmcrle` 生成的 RLE 文件解码后统计与原始一致；`tests/fixtures/multiframe*.dcm` 验证 2 帧未压缩/RLE 解码与帧切换；`test_dicom` 另通过运行时合成夹具覆盖 12 位有符号、MONOCHROME1、Padding 排除、多值窗/VOILUTFunction 与非支持传输语法。

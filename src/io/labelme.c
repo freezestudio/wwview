@@ -356,47 +356,22 @@ static cJSON *shape_object(const ww_shape *shape, cJSON *original)
     return object;
 }
 
-ww_error ww_annotations_save(ww_annotations *annotations)
+static ww_error write_annotations_to(ww_annotations *annotations,
+                                     const char *target_path,
+                                     const char *template_path)
 {
-    if (!annotations) return WW_ERR_IO;
-    if (annotations->source_size_mismatch) return WW_ERR_MISMATCH;
-
-    char *source_path = annotations->source_path;
-    bool owned_source = false;
-    if (!source_path && annotations->image_path) {
-        source_path = json_path_for_image(annotations->image_path);
-        owned_source = true;
-        if (!source_path) {
-            size_t length = strlen(annotations->image_path);
-            source_path = malloc(length + 6);
-            if (!source_path) return WW_ERR_OOM;
-            snprintf(source_path, length + 6, "%s.json",
-                     annotations->image_path);
-        }
-    }
-    if (!source_path) return WW_ERR_IO;
-
     cJSON *root = NULL;
-    if (file_exists(source_path)) {
+    if (template_path && file_exists(template_path)) {
         char *text = NULL;
         size_t text_size = 0;
-        ww_error error = read_file(source_path, &text, &text_size);
-        if (error != WW_OK) {
-            if (owned_source) free(source_path);
-            return error;
-        }
+        ww_error error = read_file(template_path, &text, &text_size);
+        if (error != WW_OK) return error;
         root = cJSON_ParseWithLength(text, text_size);
         free(text);
-        if (!root) {
-            if (owned_source) free(source_path);
-            return WW_ERR_CORRUPT;
-        }
+        if (!root) return WW_ERR_CORRUPT;
     } else {
         root = cJSON_CreateObject();
-        if (!root) {
-            if (owned_source) free(source_path);
-            return WW_ERR_OOM;
-        }
+        if (!root) return WW_ERR_OOM;
         cJSON_AddStringToObject(root, "version", "wwview");
         cJSON_AddItemToObject(root, "flags", cJSON_CreateObject());
         cJSON_AddStringToObject(root, "imagePath",
@@ -415,7 +390,6 @@ ww_error ww_annotations_save(ww_annotations *annotations)
     cJSON *new_shapes = cJSON_CreateArray();
     if (!new_shapes) {
         cJSON_Delete(root);
-        if (owned_source) free(source_path);
         return WW_ERR_OOM;
     }
 
@@ -451,22 +425,70 @@ ww_error ww_annotations_save(ww_annotations *annotations)
 
     char *text = cJSON_Print(root);
     cJSON_Delete(root);
-    if (!text) {
-        if (owned_source) free(source_path);
-        return WW_ERR_OOM;
-    }
+    if (!text) return WW_ERR_OOM;
 
-    ww_error error = write_atomic(source_path, text);
+    ww_error error = write_atomic(target_path, text);
     cJSON_free(text);
     if (error == WW_OK) {
         annotations->dirty = false;
         for (uint32_t i = 0; i < annotations->count; ++i) {
             annotations->shapes[i].points_modified = false;
         }
-        if (!annotations->source_path) {
-            annotations->source_path = duplicate_string(source_path);
+    }
+    return error;
+}
+
+ww_error ww_annotations_save(ww_annotations *annotations)
+{
+    if (!annotations) return WW_ERR_IO;
+    if (annotations->source_size_mismatch) return WW_ERR_MISMATCH;
+
+    char *source_path = annotations->source_path;
+    bool owned_source = false;
+    if (!source_path && annotations->image_path) {
+        source_path = json_path_for_image(annotations->image_path);
+        owned_source = true;
+        if (!source_path) {
+            size_t length = strlen(annotations->image_path);
+            source_path = malloc(length + 6);
+            if (!source_path) return WW_ERR_OOM;
+            snprintf(source_path, length + 6, "%s.json",
+                     annotations->image_path);
         }
+    }
+    if (!source_path) return WW_ERR_IO;
+
+    ww_error error = write_annotations_to(annotations, source_path,
+                                          source_path);
+    if (error == WW_OK && !annotations->source_path) {
+        annotations->source_path = duplicate_string(source_path);
     }
     if (owned_source) free(source_path);
     return error;
+}
+
+ww_error ww_annotations_save_as(ww_annotations *annotations,
+                                const char *target_path)
+{
+    if (!annotations || !target_path || target_path[0] == 0) {
+        return WW_ERR_IO;
+    }
+    if (annotations->source_size_mismatch) return WW_ERR_MISMATCH;
+
+    char *new_source = duplicate_string(target_path);
+    if (!new_source) return WW_ERR_OOM;
+
+    const char *template_path = annotations->source_path;
+    if (!template_path || !file_exists(template_path)) {
+        template_path = target_path;
+    }
+    ww_error error = write_annotations_to(annotations, target_path,
+                                          template_path);
+    if (error != WW_OK) {
+        free(new_source);
+        return error;
+    }
+    free(annotations->source_path);
+    annotations->source_path = new_source;
+    return WW_OK;
 }

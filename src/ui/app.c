@@ -10,11 +10,22 @@
 #include "nuklear_ui.h"
 #include "../core/cache.h"
 
+typedef struct {
+    char        **items;
+    size_t        count;
+    size_t        capacity;
+} file_list;
+
 struct ww_load_task {
     char          *path;
     ww_image      *image;
     ww_error       error;
     SDL_AtomicInt  done;
+    bool           keep_state;
+    bool           replace_list;
+    bool           files_recursive;
+    file_list      files;
+    char          *directory;
 };
 
 static int SDLCALL load_worker(void *data)
@@ -24,12 +35,6 @@ static int SDLCALL load_worker(void *data)
     SDL_SetAtomicInt(&task->done, 1);
     return 0;
 }
-
-typedef struct {
-    char        **items;
-    size_t        count;
-    size_t        capacity;
-} file_list;
 
 static char *duplicate_string(const char *text)
 {
@@ -56,6 +61,131 @@ static char *normalize_path(const char *path)
         if (*p == '\\') *p = '/';
     }
     return copy;
+}
+
+static void reset_pending(ww_app_state *state)
+{
+    if (!state) return;
+    free(state->pending_path);
+    state->pending_path = NULL;
+    state->pending_index = 0;
+    state->pending_action = WW_PENDING_NONE;
+}
+
+static void set_pending(ww_app_state *state, ww_pending_action action,
+                        const char *path, size_t index)
+{
+    if (!state || action == WW_PENDING_NONE) return;
+    char *copy = path ? duplicate_string(path) : NULL;
+    if (path && !copy) {
+        set_status(state, "Out of memory");
+        state->dirty = true;
+        return;
+    }
+    reset_pending(state);
+    state->pending_action = action;
+    state->pending_path = copy;
+    state->pending_index = index;
+    state->dirty = true;
+}
+
+static void execute_pending(ww_app_state *state)
+{
+    ww_pending_action action = state->pending_action;
+    char *path = state->pending_path;
+    size_t index = state->pending_index;
+    state->pending_action = WW_PENDING_NONE;
+    state->pending_path = NULL;
+    state->pending_index = 0;
+    state->dirty = true;
+
+    switch (action) {
+    case WW_PENDING_QUIT:
+        state->running = false;
+        break;
+    case WW_PENDING_OPEN_IMAGE:
+        if (path) ww_app_open_image(state, path);
+        break;
+    case WW_PENDING_OPEN_DIRECTORY:
+        if (path) ww_app_open_directory(state, path);
+        break;
+    case WW_PENDING_SWITCH_IMAGE:
+        ww_app_switch_to_image(state, index);
+        break;
+    case WW_PENDING_REPLAY_RECORD:
+        ww_app_replay_record(state, index);
+        break;
+    default:
+        break;
+    }
+    free(path);
+}
+
+bool ww_app_has_pending(const ww_app_state *state)
+{
+    return state && state->pending_action != WW_PENDING_NONE;
+}
+
+void ww_app_reload_annotations(ww_app_state *state)
+{
+    if (!state || !state->image || !state->path) return;
+    ww_annotations_load(&state->annotations, state->path);
+    if ((state->annotations.image_width != 0 &&
+         state->annotations.image_width != state->image->width) ||
+        (state->annotations.image_height != 0 &&
+         state->annotations.image_height != state->image->height)) {
+        state->annotations.source_size_mismatch = true;
+    }
+    state->annotations.image_width = state->image->width;
+    state->annotations.image_height = state->image->height;
+    state->annotations.edit_mode = false;
+    state->annotation_dragging = false;
+    state->annotation_drag_pushed = false;
+    state->label_editing = false;
+    if (state->window) SDL_StopTextInput(state->window);
+    ww_app_rebuild_font(state);
+    state->dirty = true;
+}
+
+void ww_app_pending_save(ww_app_state *state)
+{
+    if (!state || state->pending_action == WW_PENDING_NONE) return;
+    ww_error error = ww_annotations_save(&state->annotations);
+    if (error != WW_OK) {
+        snprintf(state->status, sizeof(state->status), "Save failed: %s",
+                 ww_error_string(error));
+        fprintf(stderr, "annotation save failed: %s\n",
+                ww_error_string(error));
+        state->dirty = true;
+        return;
+    }
+    execute_pending(state);
+}
+
+void ww_app_pending_discard(ww_app_state *state)
+{
+    if (!state || state->pending_action == WW_PENDING_NONE) return;
+    state->annotations.dirty = false;
+    if (state->image && state->path) ww_app_reload_annotations(state);
+    execute_pending(state);
+}
+
+void ww_app_pending_cancel(ww_app_state *state)
+{
+    if (!state || state->pending_action == WW_PENDING_NONE) return;
+    reset_pending(state);
+    state->dirty = true;
+}
+
+bool ww_app_request_quit(ww_app_state *state)
+{
+    if (!state) return false;
+    if (state->image && state->annotations.dirty) {
+        set_pending(state, WW_PENDING_QUIT, NULL, 0);
+        return false;
+    }
+    state->running = false;
+    return true;
 }
 
 static const char *base_name(const char *path)
@@ -182,6 +312,18 @@ static void file_list_free(file_list *list)
     for (size_t i = 0; i < list->count; ++i) free(list->items[i]);
     free(list->items);
     *list = (file_list){0};
+}
+
+static void free_load_task(ww_load_task *task)
+{
+    if (!task) return;
+    free(task->path);
+    ww_image_free(task->image);
+    if (task->replace_list) {
+        file_list_free(&task->files);
+        free(task->directory);
+    }
+    free(task);
 }
 
 static char *join_path(const char *directory, const char *name)
@@ -452,6 +594,7 @@ void ww_app_reset(ww_app_state *state)
     state->window_setting =
         ww_window_auto(state->stats, state->image->bits_stored);
     state->invert = false;
+    state->linear_filter = false;
     state->voi_mode = state->image->voi_sigmoid ? WW_VOI_SIGMOID
                                                 : WW_VOI_DICOM;
     state->dicom_window_index = -1;
@@ -596,7 +739,7 @@ void ww_app_render(ww_app_state *state)
 
         ww_error error = ww_cpu_renderer_draw(
             state->cpu_renderer, state->image, state->frame_index, state->lut,
-            &state->view, width, height);
+            &state->view, width, height, state->linear_filter);
         if (error != WW_OK) {
             fprintf(stderr, "render failed: %s\n", ww_error_string(error));
         }
@@ -714,6 +857,7 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
     ww_view previous_view = state->view;
     ww_interaction previous_interaction = state->interaction;
     bool previous_invert = state->invert;
+    bool previous_linear = state->linear_filter;
     ww_voi_mode previous_mode = state->voi_mode;
     bool previous_fit = state->fit_to_window;
 
@@ -766,6 +910,7 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
         state->window_setting = previous_window;
         state->view = previous_view;
         state->invert = previous_invert;
+        state->linear_filter = previous_linear;
         state->voi_mode = previous_mode;
         state->fit_to_window = previous_fit;
         state->interaction = previous_interaction;
@@ -788,6 +933,7 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
         state->interaction = (ww_interaction){0};
         state->fit_to_window = true;
         state->invert = false;
+        state->linear_filter = false;
         state->voi_mode = image->voi_sigmoid ? WW_VOI_SIGMOID
                                              : WW_VOI_DICOM;
     }
@@ -804,6 +950,88 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
            image->frames, state->stats.min_value, state->stats.max_value,
            state->stats.p1, state->stats.p99, state->window_setting.level,
            state->window_setting.width);
+    return true;
+}
+
+static void replace_file_list(ww_app_state *state, file_list *list,
+                              char *directory, bool recursive)
+{
+    for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
+    free(state->files);
+    free(state->directory);
+    state->files = list->items;
+    state->file_count = list->count;
+    *list = (file_list){0};
+    state->directory = directory;
+    state->files_recursive = recursive;
+    state->files_descending = false;
+    state->text_revision++;
+    update_file_index(state, state->path);
+    clamp_file_index(state);
+}
+
+static bool start_async_open(ww_app_state *state, const char *path,
+                             file_list *list, char *directory,
+                             bool recursive)
+{
+    if (!state || !path || !list || !directory) return false;
+    if (state->loading) {
+        set_status(state, "Image load already in progress");
+        state->dirty = true;
+        return false;
+    }
+
+    ww_image *cached = take_cached_image(state, path);
+    if (cached) {
+        if (!apply_loaded_image(state, cached, path, false)) {
+            ww_image_free(cached);
+            return false;
+        }
+        replace_file_list(state, list, directory, recursive);
+        if (recursive) {
+            char message[96];
+            snprintf(message, sizeof(message),
+                     "Opened %zu image(s) from folder", state->file_count);
+            set_status(state, message);
+        }
+        state->dirty = true;
+        return true;
+    }
+
+    ww_load_task *task = calloc(1, sizeof(*task));
+    if (!task) {
+        set_status(state, "Out of memory");
+        state->dirty = true;
+        return false;
+    }
+    task->path = duplicate_string(path);
+    if (!task->path) {
+        free(task);
+        set_status(state, "Out of memory");
+        state->dirty = true;
+        return false;
+    }
+    task->keep_state = false;
+    task->replace_list = true;
+    task->files_recursive = recursive;
+
+    SDL_Thread *thread = SDL_CreateThread(load_worker, "wwview-load", task);
+    if (!thread) {
+        free(task->path);
+        free(task);
+        set_status(state, "Could not start image loading");
+        state->dirty = true;
+        return false;
+    }
+
+    task->files = *list;
+    *list = (file_list){0};
+    task->directory = directory;
+    state->load_thread = thread;
+    state->load_task = task;
+    state->loading = true;
+    state->dirty = true;
+    printf("loading %s...\n", path);
     return true;
 }
 
@@ -862,6 +1090,15 @@ bool ww_app_open_path(ww_app_state *state, const char *path, bool keep_state)
 bool ww_app_open_image(ww_app_state *state, const char *path)
 {
     if (!state || !path) return false;
+    if (state->image && state->annotations.dirty) {
+        set_pending(state, WW_PENDING_OPEN_IMAGE, path, 0);
+        return false;
+    }
+    if (state->loading) {
+        set_status(state, "Image load already in progress");
+        state->dirty = true;
+        return false;
+    }
 
     char *normalized = normalize_path(path);
     if (!normalized) {
@@ -875,28 +1112,16 @@ bool ww_app_open_image(ww_app_state *state, const char *path)
         return false;
     }
 
-    file_list list;
-    bool has_list = collect_images(directory, &list);
+    file_list list = {0};
+    collect_images(directory, &list);
 
-    if (!open_path_impl(state, normalized, false)) {
+    if (!start_async_open(state, normalized, &list, directory, false)) {
         free(normalized);
         free(directory);
-        if (has_list) file_list_free(&list);
+        file_list_free(&list);
         return false;
     }
     free(normalized);
-
-    for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
-    free(state->files);
-    free(state->directory);
-    state->files = has_list ? list.items : NULL;
-    state->file_count = has_list ? list.count : 0;
-    state->directory = directory;
-    state->files_recursive = false;
-    state->files_descending = false;
-    state->text_revision++;
-    if (has_list) update_file_index(state, state->path);
-    clamp_file_index(state);
     return true;
 }
 
@@ -922,7 +1147,7 @@ static bool open_directory_impl(ww_app_state *state, const char *path)
     }
 
     char *directory = duplicate_string(path);
-    char *first = duplicate_string(list.items[0]);
+    char *first = list.count > 0 ? duplicate_string(list.items[0]) : NULL;
     if (!directory || !first) {
         free(directory);
         free(first);
@@ -932,37 +1157,23 @@ static bool open_directory_impl(ww_app_state *state, const char *path)
         return false;
     }
 
-    bool opened = ww_app_open_path(state, first, false);
-    free(first);
-    if (!opened) {
+    if (!start_async_open(state, first, &list, directory, true)) {
+        free(first);
         free(directory);
         file_list_free(&list);
         return false;
     }
-
-    for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
-    free(state->files);
-    free(state->directory);
-    state->files = list.items;
-    state->file_count = list.count;
-    state->directory = directory;
-    state->files_recursive = true;
-    state->files_descending = false;
-    state->text_revision++;
-    update_file_index(state, state->path);
-    clamp_file_index(state);
-
-    char message[96];
-    snprintf(message, sizeof(message), "Opened %zu image(s) from folder",
-             state->file_count);
-    set_status(state, message);
-    state->dirty = true;
+    free(first);
     return true;
 }
 
 bool ww_app_open_directory(ww_app_state *state, const char *path)
 {
     if (!state || !path) return false;
+    if (state->image && state->annotations.dirty) {
+        set_pending(state, WW_PENDING_OPEN_DIRECTORY, path, 0);
+        return false;
+    }
     char *normalized = normalize_path(path);
     if (!normalized) {
         set_status(state, "Out of memory");
@@ -985,6 +1196,53 @@ bool ww_app_open_folder_dialog(ww_app_state *state)
     return ww_dialog_open_folder(state->window, state->directory);
 }
 
+bool ww_app_open_save_dialog(ww_app_state *state)
+{
+    if (!state || !state->window || !state->image) return false;
+
+    char *location = NULL;
+    if (state->annotations.source_path) {
+        location = duplicate_string(state->annotations.source_path);
+    } else if (state->path) {
+        size_t length = strlen(state->path);
+        location = malloc(length + 6);
+        if (location) {
+            snprintf(location, length + 6, "%s.json", state->path);
+        }
+    } else if (state->directory) {
+        location = join_path(state->directory, "annotations.json");
+    } else {
+        location = duplicate_string("annotations.json");
+    }
+    if (!location) {
+        set_status(state, "Out of memory");
+        state->dirty = true;
+        return false;
+    }
+    bool opened = ww_dialog_save_file(state->window, location);
+    free(location);
+    if (opened) state->dirty = true;
+    return opened;
+}
+
+bool ww_app_save_annotations_as(ww_app_state *state, const char *path)
+{
+    if (!state || !path) return false;
+    ww_error error = ww_annotations_save_as(&state->annotations, path);
+    if (error != WW_OK) {
+        snprintf(state->status, sizeof(state->status), "Save failed: %s",
+                 ww_error_string(error));
+        fprintf(stderr, "annotation save as failed: %s\n",
+                ww_error_string(error));
+        state->dirty = true;
+        return false;
+    }
+    snprintf(state->status, sizeof(state->status), "Saved annotations to %s",
+             path);
+    state->dirty = true;
+    return true;
+}
+
 void ww_app_poll_dialog(ww_app_state *state)
 {
     if (!state) return;
@@ -1003,6 +1261,8 @@ void ww_app_poll_dialog(ww_app_state *state)
         ww_app_open_image(state, path);
     } else if (kind == WW_DIALOG_OPEN_FOLDER) {
         ww_app_open_directory(state, path);
+    } else if (kind == WW_DIALOG_SAVE_FILE) {
+        ww_app_save_annotations_as(state, path);
     }
     free(path);
     state->dirty = true;
@@ -1034,6 +1294,7 @@ static bool start_async_load(ww_app_state *state, const char *path)
         state->dirty = true;
         return false;
     }
+    task->keep_state = true;
 
     SDL_Thread *thread =
         SDL_CreateThread(load_worker, "wwview-load", task);
@@ -1070,19 +1331,32 @@ void ww_app_poll_load(ww_app_state *state)
                 ww_error_string(task->error));
         set_status(state, ww_error_string(task->error));
         ww_image_free(task->image);
+        task->image = NULL;
     } else if (state->annotations.dirty) {
         fprintf(stderr,
                 "annotations changed during load; keeping current image\n");
         set_status(state,
                    "Annotations changed during load — kept current image");
         ww_image_free(task->image);
-    } else if (!apply_loaded_image(state, task->image, task->path, true)) {
+        task->image = NULL;
+    } else if (!apply_loaded_image(state, task->image, task->path,
+                                   task->keep_state)) {
         ww_image_free(task->image);
+        task->image = NULL;
         set_status(state, "Could not apply the loaded image");
+    } else if (task->replace_list) {
+        replace_file_list(state, &task->files, task->directory,
+                          task->files_recursive);
+        task->directory = NULL;
+        if (task->files_recursive) {
+            char message[96];
+            snprintf(message, sizeof(message),
+                     "Opened %zu image(s) from folder", state->file_count);
+            set_status(state, message);
+        }
     }
 
-    free(task->path);
-    free(task);
+    free_load_task(task);
     state->dirty = true;
 }
 
@@ -1226,6 +1500,10 @@ bool ww_app_replay_record(ww_app_state *state, size_t index)
     if (!record->image_path) return false;
 
     if (!state->path || !paths_equal(record->image_path, state->path)) {
+        if (state->annotations.dirty) {
+            set_pending(state, WW_PENDING_REPLAY_RECORD, NULL, index);
+            return false;
+        }
         bool found = false;
         for (size_t i = 0; i < state->file_count; ++i) {
             if (paths_equal(state->files[i], record->image_path)) {
@@ -1386,15 +1664,11 @@ bool ww_app_switch_to_image(ww_app_state *state, size_t index)
         state->dirty = true;
         return false;
     }
+    if (index == state->file_index && state->image) return false;
     if (state->annotations.dirty) {
-        set_status(state,
-                   "Save annotations first (Ctrl+S) or discard (Ctrl+D)");
-        fprintf(stderr,
-                "annotations have unsaved changes; Ctrl+S or Ctrl+D first\n");
-        state->dirty = true;
+        set_pending(state, WW_PENDING_SWITCH_IMAGE, NULL, index);
         return false;
     }
-    if (index == state->file_index && state->image) return false;
     return start_async_load(state, state->files[index]);
 }
 
@@ -1414,13 +1688,12 @@ static void free_state(ww_app_state *state)
         state->load_thread = NULL;
     }
     if (state->load_task) {
-        free(state->load_task->path);
-        ww_image_free(state->load_task->image);
-        free(state->load_task);
+        free_load_task(state->load_task);
         state->load_task = NULL;
     }
     free(state->histogram);
     free(state->roi_histogram);
+    reset_pending(state);
     free(state->path);
     free(state->directory);
     for (size_t i = 0; i < state->file_count; ++i) free(state->files[i]);
