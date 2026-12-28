@@ -372,7 +372,7 @@ static void draw_histogram(SDL_Renderer *renderer, const ww_app_state *state)
     float font_height = overlay_font_height(state);
     float title_y = panel.y + fmaxf(0.0f, (header - font_height) * 0.5f);
     overlay_draw_text(state, panel.x + 6.0f * scale, title_y, "Histogram");
-    const char *hint = "drag";
+    const char *hint = "drag / edge resize";
     float hint_width = overlay_text_width(state, hint);
     overlay_draw_text(state, panel.x + panel.w - hint_width - 6.0f * scale,
                       title_y, hint);

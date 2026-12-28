@@ -87,7 +87,7 @@ static void set_pending(ww_app_state *state, ww_pending_action action,
     state->pending_path = copy;
     state->pending_index = index;
     state->panning = false;
-    state->histogram_dragging = false;
+    state->histogram_drag_mode = WW_HISTOGRAM_DRAG_NONE;
     state->dirty = true;
 }
 
@@ -611,7 +611,7 @@ void ww_app_reset(ww_app_state *state)
     state->interaction.roi = (ww_rect){0};
     state->interaction.window_dragging = false;
     state->panning = false;
-    state->histogram_dragging = false;
+    state->histogram_drag_mode = WW_HISTOGRAM_DRAG_NONE;
     ww_app_rebuild_lut(state);
     state->dirty = true;
 }
@@ -941,7 +941,7 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
                                              : WW_VOI_DICOM;
     }
     state->panning = false;
-    state->histogram_dragging = false;
+    state->histogram_drag_mode = WW_HISTOGRAM_DRAG_NONE;
 
     update_file_index(state, path);
     ww_app_rebuild_lut(state);

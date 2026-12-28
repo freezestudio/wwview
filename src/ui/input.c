@@ -96,20 +96,122 @@ static bool histogram_body_hit(const ww_app_state *state, float window_x,
     return true;
 }
 
+static bool histogram_value_bounds(const ww_app_state *state, double *low,
+                                   double *high, SDL_FRect *plot)
+{
+    if (!state || !state->image || state->histogram_view.peak == 0) {
+        return false;
+    }
+    double minimum = state->histogram_view.low;
+    double maximum = state->histogram_view.high;
+    if (!(maximum > minimum)) return false;
+    if (!ww_ui_histogram_plot_bounds(plot)) return false;
+    if (low) *low = minimum;
+    if (high) *high = maximum;
+    return true;
+}
+
+static double histogram_value_to_x(double value, double low, double high,
+                                   const SDL_FRect *plot)
+{
+    double ratio = (value - low) / (high - low);
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    return (double)plot->x + ratio * (double)plot->w;
+}
+
+static double histogram_x_to_value(double x, double low, double high,
+                                   const SDL_FRect *plot)
+{
+    double ratio = (x - (double)plot->x) / (double)plot->w;
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    return low + ratio * (high - low);
+}
+
+static void begin_histogram_drag(ww_app_state *state, double screen_x,
+                                 double screen_y)
+{
+    (void)screen_y;
+    double low = 0.0;
+    double high = 0.0;
+    SDL_FRect plot;
+    if (!histogram_value_bounds(state, &low, &high, &plot)) return;
+
+    double level = state->window_setting.level;
+    double width = state->window_setting.width;
+    if (width < 1.0) width = 1.0;
+    double x_lower =
+        histogram_value_to_x(level - width * 0.5, low, high, &plot);
+    double x_upper =
+        histogram_value_to_x(level + width * 0.5, low, high, &plot);
+    double scale = state->ui_scale > 0.0f ? (double)state->ui_scale : 1.0;
+    double tolerance = 8.0 * scale;
+    double distance_lower = fabs(screen_x - x_lower);
+    double distance_upper = fabs(screen_x - x_upper);
+
+    ww_histogram_drag_mode mode = WW_HISTOGRAM_DRAG_MOVE;
+    if (distance_lower <= tolerance && distance_lower <= distance_upper) {
+        mode = WW_HISTOGRAM_DRAG_LEFT_EDGE;
+    } else if (distance_upper <= tolerance) {
+        mode = WW_HISTOGRAM_DRAG_RIGHT_EDGE;
+    }
+
+    state->histogram_drag_mode = mode;
+    state->histogram_drag_start_x = screen_x;
+    state->histogram_drag_start_level = level;
+    state->histogram_drag_start_width = width;
+    if (mode == WW_HISTOGRAM_DRAG_MOVE) {
+        state->window_setting.level =
+            histogram_x_to_value(screen_x, low, high, &plot);
+        state->interaction.roi_windowed = false;
+        state->dicom_window_index = -1;
+        ww_app_rebuild_lut(state);
+    }
+    state->dirty = true;
+}
+
 static void update_histogram_drag(ww_app_state *state, double screen_x,
                                   double screen_y)
 {
     (void)screen_y;
-    if (!state || !state->image) return;
+    if (!state || !state->image ||
+        state->histogram_drag_mode == WW_HISTOGRAM_DRAG_NONE) {
+        return;
+    }
+    double low = 0.0;
+    double high = 0.0;
     SDL_FRect plot;
-    if (!ww_ui_histogram_plot_bounds(&plot)) return;
-    double low = state->histogram_view.low;
-    double high = state->histogram_view.high;
-    if (!(high > low)) return;
-    double ratio = (screen_x - (double)plot.x) / (double)plot.w;
-    if (ratio < 0.0) ratio = 0.0;
-    if (ratio > 1.0) ratio = 1.0;
-    state->window_setting.level = low + ratio * (high - low);
+    if (!histogram_value_bounds(state, &low, &high, &plot)) return;
+
+    double base_level = state->histogram_drag_start_level;
+    double base_width = state->histogram_drag_start_width;
+    if (state->histogram_drag_mode == WW_HISTOGRAM_DRAG_MOVE) {
+        state->window_setting.level =
+            histogram_x_to_value(screen_x, low, high, &plot);
+        state->window_setting.width = base_width;
+    } else {
+        double value_per_pixel = (high - low) / (double)plot.w;
+        double delta = (screen_x - state->histogram_drag_start_x) *
+                       value_per_pixel;
+        double minimum_width = 1.0;
+        double maximum_width = ww_image_max_value(state->image->bits_stored);
+        if (state->histogram_drag_mode == WW_HISTOGRAM_DRAG_LEFT_EDGE) {
+            double upper = base_level + base_width * 0.5;
+            double lower = base_level - base_width * 0.5 + delta;
+            if (lower > upper - minimum_width) lower = upper - minimum_width;
+            if (lower < upper - maximum_width) lower = upper - maximum_width;
+            state->window_setting.level = (upper + lower) * 0.5;
+            state->window_setting.width = upper - lower;
+        } else {
+            double lower = base_level - base_width * 0.5;
+            double upper = base_level + base_width * 0.5 + delta;
+            if (upper < lower + minimum_width) upper = lower + minimum_width;
+            if (upper > lower + maximum_width) upper = lower + maximum_width;
+            state->window_setting.level = (upper + lower) * 0.5;
+            state->window_setting.width = upper - lower;
+        }
+    }
     state->interaction.roi_windowed = false;
     state->dicom_window_index = -1;
     ww_app_rebuild_lut(state);
@@ -290,7 +392,7 @@ static void cancel_interaction(ww_app_state *state)
         ww_app_clear_roi(state);
     }
     state->panning = false;
-    state->histogram_dragging = false;
+    state->histogram_drag_mode = WW_HISTOGRAM_DRAG_NONE;
     state->dirty = true;
 }
 
@@ -651,8 +753,7 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
                                &histogram_x, &histogram_y);
         if (ww_ui_contains(event->button.x, event->button.y)) {
             if (histogram_hit) {
-                state->histogram_dragging = true;
-                update_histogram_drag(state, histogram_x, histogram_y);
+                begin_histogram_drag(state, histogram_x, histogram_y);
             }
             state->dirty = true;
             return true;
@@ -685,8 +786,8 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         if (event->button.button == SDL_BUTTON_RIGHT) {
             state->panning = false;
         } else if (event->button.button == SDL_BUTTON_LEFT) {
-            if (state->histogram_dragging) {
-                state->histogram_dragging = false;
+            if (state->histogram_drag_mode != WW_HISTOGRAM_DRAG_NONE) {
+                state->histogram_drag_mode = WW_HISTOGRAM_DRAG_NONE;
                 state->dirty = true;
             } else if (state->annotation_dragging) {
                 state->annotation_dragging = false;
@@ -701,7 +802,8 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
 
     case SDL_EVENT_MOUSE_MOTION: {
         if (!state->panning && !state->interaction.roi_active &&
-            !state->annotation_dragging && !state->histogram_dragging &&
+            !state->annotation_dragging &&
+            state->histogram_drag_mode == WW_HISTOGRAM_DRAG_NONE &&
             ww_ui_contains(event->motion.x, event->motion.y)) {
             state->dirty = true;
             return true;
@@ -711,7 +813,7 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         window_to_render(state, event->motion.x, event->motion.y, &render_x,
                          &render_y);
 
-        if (state->histogram_dragging) {
+        if (state->histogram_drag_mode != WW_HISTOGRAM_DRAG_NONE) {
             update_histogram_drag(state, render_x, render_y);
         } else if (state->annotation_dragging) {
             update_annotation_drag(state, render_x, render_y);
@@ -727,7 +829,7 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             state->fit_to_window = false;
             state->dirty = true;
         }
-        if (!state->histogram_dragging) {
+        if (state->histogram_drag_mode == WW_HISTOGRAM_DRAG_NONE) {
             ww_app_update_cursor(state, render_x, render_y);
         }
         return true;

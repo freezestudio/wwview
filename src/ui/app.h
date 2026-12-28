@@ -22,6 +22,13 @@ typedef enum {
     WW_PENDING_REPLAY_RECORD
 } ww_pending_action;
 
+typedef enum {
+    WW_HISTOGRAM_DRAG_NONE = 0,
+    WW_HISTOGRAM_DRAG_MOVE,
+    WW_HISTOGRAM_DRAG_LEFT_EDGE,
+    WW_HISTOGRAM_DRAG_RIGHT_EDGE
+} ww_histogram_drag_mode;
+
 typedef struct ww_app_state {
     SDL_Window       *window;
     SDL_Renderer     *renderer;
@@ -87,7 +94,10 @@ typedef struct ww_app_state {
     bool              panning;
     float             pan_x;
     float             pan_y;
-    bool              histogram_dragging;
+    ww_histogram_drag_mode histogram_drag_mode;
+    double            histogram_drag_start_x;
+    double            histogram_drag_start_level;
+    double            histogram_drag_start_width;
 
     bool              cursor_valid;
     double            cursor_image_x;
