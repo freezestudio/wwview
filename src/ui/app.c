@@ -1344,15 +1344,18 @@ void ww_app_poll_load(ww_app_state *state)
         ww_image_free(task->image);
         task->image = NULL;
         set_status(state, "Could not apply the loaded image");
-    } else if (task->replace_list) {
-        replace_file_list(state, &task->files, task->directory,
-                          task->files_recursive);
-        task->directory = NULL;
-        if (task->files_recursive) {
-            char message[96];
-            snprintf(message, sizeof(message),
-                     "Opened %zu image(s) from folder", state->file_count);
-            set_status(state, message);
+    } else {
+        task->image = NULL; /* 所有权已转交给 state->image */
+        if (task->replace_list) {
+            replace_file_list(state, &task->files, task->directory,
+                              task->files_recursive);
+            task->directory = NULL;
+            if (task->files_recursive) {
+                char message[96];
+                snprintf(message, sizeof(message),
+                         "Opened %zu image(s) from folder", state->file_count);
+                set_status(state, message);
+            }
         }
     }
 
