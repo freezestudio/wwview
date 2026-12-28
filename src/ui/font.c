@@ -112,10 +112,14 @@ static uint32_t utf8_next(const char **text)
     return codepoint;
 }
 
+#define WW_FONT_MAX_GLYPHS 4096
+#define WW_FONT_MAX_ATLAS_DIMENSION 4096
+
 static bool add_codepoint(uint32_t **codepoints, size_t *count,
                           size_t *capacity, uint32_t codepoint)
 {
     if (codepoint == 0) return true;
+    if (*count >= WW_FONT_MAX_GLYPHS) return true;
     for (size_t i = 0; i < *count; ++i) {
         if ((*codepoints)[i] == codepoint) return true;
     }
@@ -241,9 +245,18 @@ bool ww_font_rebuild(ww_font *font, const char *const *labels,
     }
 
     int pixel = (int)ceilf(font->pixel_size);
+    if (pixel <= 0) pixel = 1;
     int cell = pixel + 8;
     int columns = 32;
+    if (cell > WW_FONT_MAX_ATLAS_DIMENSION / columns) {
+        free(codepoints);
+        return false;
+    }
+    int max_rows = WW_FONT_MAX_ATLAS_DIMENSION / cell;
     int rows = (int)((count + (size_t)columns - 1) / (size_t)columns);
+    if (rows > max_rows) rows = max_rows;
+    size_t max_glyphs = (size_t)columns * (size_t)rows;
+    if (count > max_glyphs) count = max_glyphs;
     int atlas_width = columns * cell;
     int atlas_height = rows * cell;
     uint32_t *pixels =

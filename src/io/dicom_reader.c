@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,10 +18,15 @@ struct ww_dicom {
     bool           big_endian;
     bool           encapsulated;
     bool           is_rle;
+    bool           has_pixel_data;
+    bool           has_high_bit;
     size_t         pixel_offset;
     size_t         pixel_length;
     ww_dicom_meta  meta;
 };
+
+#define WW_DICOM_MAX_FRAMES 100000u
+#define WW_DICOM_MAX_TOTAL_PIXELS ((size_t)1 << 30)
 
 static const struct {
     uint32_t    tag;
@@ -64,6 +70,14 @@ static uint32_t read_uint32(const uint8_t *data, bool big_endian)
            (uint32_t)data[2] << 8 | (uint32_t)data[3])
         : ((uint32_t)data[3] << 24 | (uint32_t)data[2] << 16 |
            (uint32_t)data[1] << 8 | (uint32_t)data[0]);
+}
+
+static bool read_us_value(const uint8_t *data, size_t length, bool big_endian,
+                          uint16_t *out)
+{
+    if (!data || !out || length < 2) return false;
+    *out = read_uint16(data, big_endian);
+    return true;
 }
 
 static bool vr_has_32bit_length(const char *vr)
@@ -137,12 +151,14 @@ static double parse_decimal(const char *text)
         }
         int exponent = 0;
         while (isdigit((unsigned char)*p)) {
-            exponent = exponent * 10 + (*p - '0');
+            /* 限制指数累积，避免恶意 DS 值触发整数溢出。 */
+            if (exponent < 1000) exponent = exponent * 10 + (*p - '0');
             ++p;
         }
         value *= pow(10.0, (double)(exponent_sign * exponent));
     }
 
+    if (!isfinite(value)) return 0.0;
     return sign * value;
 }
 
@@ -174,7 +190,11 @@ static int parse_is_value(const uint8_t *data, size_t length)
 {
     char buffer[64];
     copy_trimmed(buffer, sizeof(buffer), data, length);
-    return (int)parse_decimal(buffer);
+    double value = parse_decimal(buffer);
+    if (!isfinite(value)) return 0;
+    if (value > (double)INT_MAX) return INT_MAX;
+    if (value < (double)INT_MIN) return INT_MIN;
+    return (int)value;
 }
 
 static bool read_header(ww_dicom *dicom, uint32_t *tag, char vr[3],
@@ -258,7 +278,10 @@ static bool skip_sequence(ww_dicom *dicom, int depth)
             if (length == 0xFFFFFFFFu) {
                 if (!skip_elements(dicom, depth + 1)) return false;
             } else {
-                if (dicom->position + length > dicom->size) return false;
+                if (dicom->position > dicom->size ||
+                    length > dicom->size - dicom->position) {
+                    return false;
+                }
                 dicom->position += length;
             }
         } else {
@@ -287,7 +310,10 @@ static bool skip_elements(ww_dicom *dicom, int depth)
                 if (length == 0xFFFFFFFFu) {
                     if (!skip_elements(dicom, depth + 1)) return false;
                 } else {
-                    if (dicom->position + length > dicom->size) return false;
+                    if (dicom->position > dicom->size ||
+                        length > dicom->size - dicom->position) {
+                        return false;
+                    }
                     dicom->position += length;
                 }
             }
@@ -300,7 +326,10 @@ static bool skip_elements(ww_dicom *dicom, int depth)
             if (undefined) {
                 if (!skip_sequence(dicom, depth + 1)) return false;
             } else {
-                if (dicom->position + length > dicom->size) return false;
+                if (dicom->position > dicom->size ||
+                    length > dicom->size - dicom->position) {
+                    return false;
+                }
                 dicom->position += length;
             }
         }
@@ -308,7 +337,7 @@ static bool skip_elements(ww_dicom *dicom, int depth)
     return false;
 }
 
-static void parse_dataset(ww_dicom *dicom)
+static bool parse_dataset(ww_dicom *dicom)
 {
     int center_count = 0;
     int width_count = 0;
@@ -319,11 +348,12 @@ static void parse_dataset(ww_dicom *dicom)
         char vr[3];
         bool undefined;
 
-        if (!read_header(dicom, &tag, vr, &length, &undefined)) break;
+        if (!read_header(dicom, &tag, vr, &length, &undefined)) return false;
 
         size_t value_position = dicom->position;
 
         if (tag == 0x7FE00010u) {
+            dicom->has_pixel_data = true;
             dicom->pixel_offset = value_position;
             dicom->pixel_length = length;
             if (undefined) dicom->encapsulated = true;
@@ -331,13 +361,17 @@ static void parse_dataset(ww_dicom *dicom)
         }
 
         if (undefined) {
-            if (!skip_sequence(dicom, 0)) break;
+            if (!skip_sequence(dicom, 0)) return false;
             continue;
         }
 
-        if (value_position + length > dicom->size) break;
+        if (value_position > dicom->size ||
+            length > dicom->size - value_position) {
+            return false;
+        }
 
         const uint8_t *value = dicom->buffer + value_position;
+        uint16_t raw = 0;
         switch (tag) {
         case 0x00080060:
             copy_trimmed(dicom->meta.modality, sizeof(dicom->meta.modality),
@@ -356,43 +390,71 @@ static void parse_dataset(ww_dicom *dicom)
                          sizeof(dicom->meta.sop_instance_uid), value, length);
             break;
         case 0x00280010:
-            dicom->meta.height = read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.height = raw;
             break;
         case 0x00280011:
-            dicom->meta.width = read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.width = raw;
             break;
         case 0x00280002:
-            dicom->meta.samples_per_pixel =
-                (uint8_t)read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.samples_per_pixel = (uint8_t)raw;
             break;
         case 0x00280100:
-            dicom->meta.bits_allocated =
-                read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.bits_allocated = raw;
             break;
         case 0x00280101:
-            dicom->meta.bits_stored = read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.bits_stored = raw;
             break;
         case 0x00280102:
-            dicom->meta.high_bit = read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.high_bit = raw;
+            dicom->has_high_bit = true;
             break;
         case 0x00280103:
-            dicom->meta.pixel_representation =
-                (uint8_t)read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
+            dicom->meta.pixel_representation = (uint8_t)raw;
             break;
-        case 0x00280008:
-            dicom->meta.frames = (uint32_t)parse_is_value(value, length);
+        case 0x00280008: {
+            int frames = parse_is_value(value, length);
+            if (frames > 0) {
+                if ((uint32_t)frames > WW_DICOM_MAX_FRAMES) return false;
+                dicom->meta.frames = (uint32_t)frames;
+            } else if (frames < 0) {
+                return false;
+            }
             break;
+        }
         case 0x00280004:
             copy_trimmed(dicom->meta.photometric,
                          sizeof(dicom->meta.photometric), value, length);
             break;
         case 0x00281050:
-            center_count = parse_ds_values(value, length,
-                                           dicom->meta.window_centers, 4);
+            center_count = parse_ds_values(
+                value, length, dicom->meta.window_centers,
+                WW_MAX_WINDOW_PRESETS);
             break;
         case 0x00281051:
-            width_count = parse_ds_values(value, length,
-                                          dicom->meta.window_widths, 4);
+            width_count = parse_ds_values(
+                value, length, dicom->meta.window_widths,
+                WW_MAX_WINDOW_PRESETS);
             break;
         case 0x00281052: {
             char temporary[64];
@@ -411,7 +473,9 @@ static void parse_dataset(ww_dicom *dicom)
                          sizeof(dicom->meta.voi_lut_function), value, length);
             break;
         case 0x00280120: {
-            uint16_t raw = read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
             dicom->meta.padding_value = dicom->meta.pixel_representation
                 ? (int32_t)(int16_t)raw
                 : (int32_t)raw;
@@ -419,7 +483,9 @@ static void parse_dataset(ww_dicom *dicom)
             break;
         }
         case 0x00280121: {
-            uint16_t raw = read_uint16(value, dicom->big_endian);
+            if (!read_us_value(value, length, dicom->big_endian, &raw)) {
+                return false;
+            }
             dicom->meta.padding_range_limit = dicom->meta.pixel_representation
                 ? (int32_t)(int16_t)raw
                 : (int32_t)raw;
@@ -435,7 +501,7 @@ static void parse_dataset(ww_dicom *dicom)
 
     if (center_count > 0 && width_count > 0) {
         int count = center_count < width_count ? center_count : width_count;
-        if (count > 4) count = 4;
+        if (count > WW_MAX_WINDOW_PRESETS) count = WW_MAX_WINDOW_PRESETS;
         dicom->meta.window_count = count;
         dicom->meta.has_window = 1;
         dicom->meta.window_center = dicom->meta.window_centers[0];
@@ -444,6 +510,11 @@ static void parse_dataset(ww_dicom *dicom)
 
     if (dicom->meta.frames == 0) dicom->meta.frames = 1;
     if (dicom->meta.rescale_slope == 0.0) dicom->meta.rescale_slope = 1.0;
+    if (!dicom->has_high_bit) {
+        dicom->meta.high_bit =
+            dicom->meta.bits_stored > 0 ? dicom->meta.bits_stored - 1 : 0;
+    }
+    return true;
 }
 
 ww_error ww_dicom_open(const char *utf8_path, ww_dicom **out)
@@ -508,7 +579,8 @@ ww_error ww_dicom_open(const char *utf8_path, ww_dicom **out)
             break;
         }
         size_t value_position = dicom->position;
-        if (value_position + length > dicom->size) {
+        if (value_position > dicom->size ||
+            length > dicom->size - value_position) {
             ww_dicom_close(dicom);
             return WW_ERR_CORRUPT;
         }
@@ -544,7 +616,10 @@ ww_error ww_dicom_open(const char *utf8_path, ww_dicom **out)
     dicom->big_endian = explicit_be;
     dicom->encapsulated = rle || jpeg_family;
     dicom->is_rle = rle;
-    parse_dataset(dicom);
+    if (!parse_dataset(dicom)) {
+        ww_dicom_close(dicom);
+        return WW_ERR_CORRUPT;
+    }
 
     *out = dicom;
     return WW_OK;
@@ -585,14 +660,18 @@ static ww_error collect_fragments(ww_dicom *dicom, ww_fragment_list *list)
     *list = (ww_fragment_list){0};
 
     size_t position = dicom->pixel_offset;
-    if (position + 8 > dicom->size) return WW_ERR_CORRUPT;
+    if (position > dicom->size || dicom->size - position < 8) {
+        return WW_ERR_CORRUPT;
+    }
 
     uint16_t group = read_uint16(dicom->buffer + position, false);
     uint16_t element = read_uint16(dicom->buffer + position + 2, false);
     uint32_t length = read_uint32(dicom->buffer + position + 4, false);
     if (group != 0xFFFE || element != 0xE000) return WW_ERR_CORRUPT;
     position += 8;
-    if (position + length > dicom->size) return WW_ERR_CORRUPT;
+    if (position > dicom->size || length > dicom->size - position) {
+        return WW_ERR_CORRUPT;
+    }
 
     if (length > 0) {
         if (length % 4 != 0) return WW_ERR_CORRUPT;
@@ -607,7 +686,7 @@ static ww_error collect_fragments(ww_dicom *dicom, ww_fragment_list *list)
     position += length; /* Basic Offset Table */
     list->first_item_offset = position;
 
-    while (position + 8 <= dicom->size) {
+    while (position <= dicom->size && dicom->size - position >= 8) {
         size_t item_offset = position;
         group = read_uint16(dicom->buffer + position, false);
         element = read_uint16(dicom->buffer + position + 2, false);
@@ -620,7 +699,7 @@ static ww_error collect_fragments(ww_dicom *dicom, ww_fragment_list *list)
             fragment_list_free(list);
             return WW_ERR_CORRUPT;
         }
-        if (position + length > dicom->size) {
+        if (position > dicom->size || length > dicom->size - position) {
             fragment_list_free(list);
             return WW_ERR_CORRUPT;
         }
@@ -690,6 +769,7 @@ static ww_error build_frame_buffer(const ww_fragment_list *list,
             if (start_skip >= length) continue;
             length -= start_skip;
         }
+        if (length > SIZE_MAX - total) return WW_ERR_CORRUPT;
         total += length;
     }
     if (total == 0) return WW_ERR_CORRUPT;
@@ -752,8 +832,8 @@ static bool packbits_decode(const uint8_t *source, size_t source_size,
 
 static bool decode_rle_frame(const uint8_t *frame, size_t frame_size,
                              uint16_t bits_allocated, uint16_t bits_stored,
-                             uint8_t pixel_representation, uint16_t *out,
-                             size_t pixel_count)
+                             uint32_t bit_shift, uint8_t pixel_representation,
+                             uint16_t *out, size_t pixel_count)
 {
     if (frame_size < 64) return false;
 
@@ -764,10 +844,11 @@ static bool decode_rle_frame(const uint8_t *frame, size_t frame_size,
     for (int i = 0; i < 15; ++i) {
         offsets[i] = read_uint32(frame + 4 + (size_t)i * 4, false);
     }
-    offsets[15] = (uint32_t)frame_size;
+    offsets[15] = frame_size > UINT32_MAX ? UINT32_MAX : (uint32_t)frame_size;
 
     uint32_t expected_segments = bits_allocated == 16 ? 2 : 1;
     if (segment_count < expected_segments) return false;
+    if (pixel_count > SIZE_MAX / expected_segments) return false;
 
     uint8_t *planes = malloc((size_t)expected_segments * pixel_count);
     if (!planes) return false;
@@ -800,7 +881,7 @@ static bool decode_rle_frame(const uint8_t *frame, size_t frame_size,
             ? ((uint32_t)planes[i] << 8) |
                   (uint32_t)planes[pixel_count + i]
             : planes[i];
-        raw &= mask;
+        raw = (raw >> bit_shift) & mask;
 
         uint16_t storage;
         if (pixel_representation) {
@@ -825,22 +906,45 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
     if (!dicom || !pixels || !count || !owned) return WW_ERR_CORRUPT;
 
     const ww_dicom_meta *meta = &dicom->meta;
+    if (!dicom->has_pixel_data) return WW_ERR_CORRUPT;
     if (meta->width == 0 || meta->height == 0) return WW_ERR_CORRUPT;
     if (meta->samples_per_pixel != 1) return WW_ERR_UNSUPPORTED;
+    if (meta->photometric[0] &&
+        strcmp(meta->photometric, "MONOCHROME1") != 0 &&
+        strcmp(meta->photometric, "MONOCHROME2") != 0) {
+        return WW_ERR_UNSUPPORTED;
+    }
     if (meta->bits_allocated != 8 && meta->bits_allocated != 16) {
         return WW_ERR_UNSUPPORTED;
     }
     if (meta->bits_stored == 0 || meta->bits_stored > meta->bits_allocated) {
         return WW_ERR_CORRUPT;
     }
+    if (meta->high_bit < meta->bits_stored - 1 ||
+        meta->high_bit >= meta->bits_allocated) {
+        return WW_ERR_CORRUPT;
+    }
 
     uint32_t frames = meta->frames ? meta->frames : 1;
+    if (frames > WW_DICOM_MAX_FRAMES) return WW_ERR_CORRUPT;
     size_t bytes_per_sample = meta->bits_allocated / 8;
     if ((size_t)meta->width > SIZE_MAX / meta->height) return WW_ERR_CORRUPT;
     size_t pixel_count = (size_t)meta->width * meta->height;
     if (pixel_count > SIZE_MAX / frames) return WW_ERR_CORRUPT;
     size_t total_pixels = pixel_count * frames;
-    if (total_pixels > SIZE_MAX / bytes_per_sample) return WW_ERR_CORRUPT;
+    if (total_pixels > WW_DICOM_MAX_TOTAL_PIXELS ||
+        total_pixels > SIZE_MAX / sizeof(uint16_t) ||
+        total_pixels > SIZE_MAX / bytes_per_sample) {
+        return WW_ERR_CORRUPT;
+    }
+
+    uint32_t effective_bits = meta->bits_stored;
+    uint32_t bit_shift = meta->high_bit + 1 - meta->bits_stored;
+    uint32_t mask = effective_bits >= 16 ? 0xFFFFu
+                                         : ((1u << effective_bits) - 1u);
+    uint32_t offset = meta->pixel_representation
+        ? (1u << (effective_bits - 1))
+        : 0u;
 
     if (dicom->encapsulated) {
         if (!dicom->is_rle) return WW_ERR_UNSUPPORTED;
@@ -867,8 +971,8 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
             } else {
                 decoded = decode_rle_frame(
                     frame, frame_size, meta->bits_allocated,
-                    meta->bits_stored, meta->pixel_representation, result,
-                    pixel_count);
+                    meta->bits_stored, bit_shift, meta->pixel_representation,
+                    result, pixel_count);
                 free(frame);
             }
         } else if (fragments.bot_count >= frames) {
@@ -888,7 +992,8 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
                 }
                 decoded = decode_rle_frame(
                     frame, frame_size, meta->bits_allocated,
-                    meta->bits_stored, meta->pixel_representation,
+                    meta->bits_stored, bit_shift,
+                    meta->pixel_representation,
                     result + (size_t)i * pixel_count, pixel_count);
                 free(frame);
             }
@@ -908,7 +1013,8 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
                 }
                 decoded = decode_rle_frame(
                     frame, frame_size, meta->bits_allocated,
-                    meta->bits_stored, meta->pixel_representation,
+                    meta->bits_stored, bit_shift,
+                    meta->pixel_representation,
                     result + (size_t)i * pixel_count, pixel_count);
                 free(frame);
             }
@@ -929,7 +1035,8 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
     }
 
     size_t byte_count = total_pixels * bytes_per_sample;
-    if (dicom->pixel_offset > dicom->size ||
+    if (byte_count > dicom->pixel_length ||
+        dicom->pixel_offset > dicom->size ||
         byte_count > dicom->size - dicom->pixel_offset) {
         return WW_ERR_CORRUPT;
     }
@@ -937,19 +1044,13 @@ ww_error ww_dicom_read_pixels(ww_dicom *dicom, uint16_t **pixels, size_t *count,
     uint16_t *result = malloc(total_pixels * sizeof(uint16_t));
     if (!result) return WW_ERR_OOM;
 
-    uint32_t effective_bits = meta->bits_stored;
-    uint32_t mask = effective_bits >= 16 ? 0xFFFFu
-                                         : ((1u << effective_bits) - 1u);
-    uint32_t offset = meta->pixel_representation
-        ? (1u << (effective_bits - 1))
-        : 0u;
     const uint8_t *data = dicom->buffer + dicom->pixel_offset;
 
     for (size_t i = 0; i < total_pixels; ++i) {
         uint32_t raw = meta->bits_allocated == 16
             ? read_uint16(data + i * 2, dicom->big_endian)
             : data[i];
-        raw &= mask;
+        raw = (raw >> bit_shift) & mask;
 
         uint16_t storage;
         if (meta->pixel_representation) {

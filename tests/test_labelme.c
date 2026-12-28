@@ -57,7 +57,10 @@ int main(void)
         "\"group_id\":null,\"shape_type\":\"polygon\","
         "\"flags\":{\"x\":1},\"mask\":\"old\"},"
         "{\"label\":\"line\",\"points\":[[1,1],[2,2]],"
-        "\"shape_type\":\"line\",\"custom_shape\":7}"
+        "\"shape_type\":\"line\",\"custom_shape\":7},"
+        "{\"label\":\"strip\",\"points\":[[0,0],[1,1],[2,0]],"
+        "\"shape_type\":\"linestrip\",\"mask\":\"keep_mask\"},"
+        "{\"label\":\"broken\",\"shape_type\":\"polygon\"}"
         "]"
         "}";
 
@@ -71,10 +74,14 @@ int main(void)
 
     printf("1) load\n");
     check(ww_annotations_load(&annotations, image_path) == WW_OK, "load ok");
-    check(annotations.count == 2, "two shapes");
+    check(annotations.count == 4, "four shapes (including unparsed placeholder)");
     check(annotations.shapes[0].point_count == 4, "polygon points");
     check(!strcmp(annotations.shapes[0].label, "lesion"), "label");
     check(fabs(annotations.shapes[0].points[2] - 50.0) < 1e-9, "coordinate");
+    check(annotations.shapes[2].source_shape_type &&
+              !strcmp(annotations.shapes[2].source_shape_type, "linestrip"),
+          "unknown shape_type remembered");
+    check(annotations.shapes[3].point_count == 0, "invalid shape kept");
 
     printf("2) edit / save preserves unknown fields\n");
     ww_annotation_move_vertex(&annotations, 0, 1, 60, 10);
@@ -87,20 +94,34 @@ int main(void)
     check(text && strstr(text, "\"flags\"") != NULL, "shape unknown");
     check(text && strstr(text, "\"custom_shape\"") != NULL,
           "second shape unknown");
-    check(text && strstr(text, "\"mask\"") == NULL,
+    check(text && strstr(text, "\"old\"") == NULL,
           "edited shape mask removed");
+    check(text && strstr(text, "\"linestrip\"") != NULL,
+          "unknown shape_type preserved");
+    check(text && strstr(text, "\"keep_mask\"") != NULL,
+          "unmodified shape mask preserved");
+    check(text && strstr(text, "\"broken\"") != NULL,
+          "unparsed shape preserved");
     free(text);
 
     printf("3) reload edited file\n");
     check(ww_annotations_load(&annotations, image_path) == WW_OK, "reload");
+    check(annotations.count == 4, "all shapes persisted");
     check(fabs(annotations.shapes[0].points[2] - 60.0) < 1e-9,
           "edited coordinate persisted");
 
-    printf("4) delete / save\n");
+    printf("4) size mismatch refuses save\n");
+    annotations.source_size_mismatch = true;
+    check(ww_annotations_save(&annotations) == WW_ERR_MISMATCH,
+          "mismatched dimensions refuse overwrite");
+    annotations.source_size_mismatch = false;
+    ww_annotations_load(&annotations, image_path);
+
+    printf("5) delete / save\n");
     check(ww_annotation_delete(&annotations, 1), "delete shape");
     check(ww_annotations_save(&annotations) == WW_OK, "save after delete");
     check(ww_annotations_load(&annotations, image_path) == WW_OK, "reload");
-    check(annotations.count == 1, "one shape remains");
+    check(annotations.count == 3, "three shapes remain");
 
     ww_annotations_free(&annotations);
     ww_remove_utf8(json_path);

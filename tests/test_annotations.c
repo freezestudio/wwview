@@ -93,6 +93,31 @@ int main(void)
     ww_annotation_toggle_visible(&annotations, 0);
     check(annotations.shapes[0].visible, "shown");
 
+    printf("5) circle bounds\n");
+    ww_annotations circle;
+    ww_annotations_init(&circle);
+    circle.image_width = 100;
+    circle.image_height = 100;
+    circle.count = 1;
+    circle.capacity = 1;
+    circle.shapes = calloc(1, sizeof(ww_shape));
+    if (!circle.shapes) return 1;
+    circle.shapes[0].type = WW_SHAPE_CIRCLE;
+    circle.shapes[0].point_count = 2;
+    circle.shapes[0].points = malloc(4 * sizeof(double));
+    if (!circle.shapes[0].points) return 1;
+    double circle_points[] = { 50, 50, 30, 50 };
+    memcpy(circle.shapes[0].points, circle_points, sizeof(circle_points));
+    circle.shapes[0].visible = true;
+    circle.shapes[0].source_index = 0;
+    ww_annotation_move(&circle, 0, 50, 0);
+    check(fabs(circle.shapes[0].points[0] - 80.0) < 1e-9,
+          "circle right edge clamped to image");
+    ww_annotation_move(&circle, 0, 0, 50);
+    check(fabs(circle.shapes[0].points[1] - 80.0) < 1e-9,
+          "circle bottom edge clamped to image");
+    ww_annotations_free(&circle);
+
     ww_annotations_free(&annotations);
     printf("\n%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL",
            g_failures);

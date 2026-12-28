@@ -18,6 +18,7 @@ typedef enum {
 typedef struct {
     ww_shape_type type;
     char         *label;
+    char         *source_shape_type; /* 原始 JSON shape_type；NULL 表示新形状 */
     uint32_t      point_count;
     double       *points;       /* x0,y0,x1,y1,... 原图坐标 */
     float         color[4];
@@ -39,6 +40,7 @@ typedef struct {
     int32_t                 selected_index;
     bool                    edit_mode;
     bool                    dirty;
+    bool                    source_size_mismatch; /* JSON 尺寸与图像不一致，拒绝覆盖 */
     ww_annotation_history  *history;
 } ww_annotations;
 

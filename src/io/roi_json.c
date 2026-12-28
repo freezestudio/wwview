@@ -206,9 +206,13 @@ static bool parse_record(const cJSON *object, ww_roi_record *record)
     *record = (ww_roi_record){0};
 
     double id = 0.0;
-    if (json_number(object, "id", &id)) record->id = (uint32_t)id;
+    if (json_number(object, "id", &id) && id >= 0.0 &&
+        id <= 4294967295.0) {
+        record->id = (uint32_t)id;
+    }
     double frame = 0.0;
-    if (json_number(object, "frame", &frame) && frame >= 0.0) {
+    if (json_number(object, "frame", &frame) && frame >= 0.0 &&
+        frame <= 4294967295.0) {
         record->frame = (uint32_t)frame;
     }
 

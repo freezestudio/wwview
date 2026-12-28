@@ -92,8 +92,9 @@ void ww_app_sync_ui_scale(ww_app_state *state)
 {
     if (!state || !state->window || !state->renderer) return;
     float scale = window_display_scale(state->window);
-    if (state->font && fabsf(scale - state->ui_scale) < 0.001f) return;
+    if (fabsf(scale - state->applied_ui_scale) < 0.001f) return;
 
+    state->applied_ui_scale = scale;
     state->ui_scale = scale;
     ww_font_destroy(state->font);
     state->font = ww_font_create_default(state->renderer, 16.0f * scale);
@@ -133,6 +134,15 @@ static char *directory_of(const char *path)
     if (!slash) return duplicate_string(".");
     if (slash == path) return duplicate_string("/");
     size_t length = (size_t)(slash - path);
+    if (length == 2 && path[1] == ':') {
+        char *drive_root = malloc(4);
+        if (!drive_root) return NULL;
+        drive_root[0] = path[0];
+        drive_root[1] = ':';
+        drive_root[2] = '/';
+        drive_root[3] = 0;
+        return drive_root;
+    }
     char *directory = malloc(length + 1);
     if (!directory) return NULL;
     memcpy(directory, path, length);
@@ -174,6 +184,29 @@ static void file_list_free(file_list *list)
     *list = (file_list){0};
 }
 
+static char *join_path(const char *directory, const char *name)
+{
+    size_t directory_length = strlen(directory);
+    size_t name_length = strlen(name);
+    bool has_separator = directory_length > 0 &&
+        (directory[directory_length - 1] == '/' ||
+         directory[directory_length - 1] == '\\');
+    size_t separator_length = has_separator ? 0 : 1;
+    if (directory_length > SIZE_MAX - name_length - separator_length - 1) {
+        return NULL;
+    }
+    char *path = malloc(directory_length + separator_length + name_length + 1);
+    if (!path) return NULL;
+    memcpy(path, directory, directory_length);
+    size_t position = directory_length;
+    if (!has_separator) path[position++] = '/';
+    memcpy(path + position, name, name_length + 1);
+    for (char *p = path; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    return path;
+}
+
 static SDL_EnumerationResult SDLCALL collect_image_callback(void *userdata,
                                                             const char *dirname,
                                                             const char *fname)
@@ -181,20 +214,11 @@ static SDL_EnumerationResult SDLCALL collect_image_callback(void *userdata,
     file_list *list = userdata;
     if (!is_image_name(fname)) return SDL_ENUM_CONTINUE;
 
-    char path[4096];
-    size_t length = strlen(dirname);
-    if (length > 0 && (dirname[length - 1] == '/' ||
-                       dirname[length - 1] == '\\')) {
-        snprintf(path, sizeof(path), "%s%s", dirname, fname);
-    } else {
-        snprintf(path, sizeof(path), "%s/%s", dirname, fname);
-    }
-    for (char *p = path; *p; ++p) {
-        if (*p == '\\') *p = '/';
-    }
-
-    if (!file_list_append(list, path)) return SDL_ENUM_FAILURE;
-    return SDL_ENUM_CONTINUE;
+    char *path = join_path(dirname, fname);
+    if (!path) return SDL_ENUM_FAILURE;
+    bool appended = file_list_append(list, path);
+    free(path);
+    return appended ? SDL_ENUM_CONTINUE : SDL_ENUM_FAILURE;
 }
 
 static int compare_paths(const void *left, const void *right)
@@ -219,6 +243,7 @@ static bool collect_images(const char *directory, file_list *list)
 typedef struct {
     file_list *files;
     file_list *directories;
+    bool       failed;
 } collect_tree_context;
 
 static SDL_EnumerationResult SDLCALL collect_tree_callback(void *userdata,
@@ -228,29 +253,28 @@ static SDL_EnumerationResult SDLCALL collect_tree_callback(void *userdata,
     collect_tree_context *context = userdata;
     if (fname[0] == '.') return SDL_ENUM_CONTINUE;
 
-    char path[4096];
-    size_t length = strlen(dirname);
-    if (length > 0 && (dirname[length - 1] == '/' ||
-                       dirname[length - 1] == '\\')) {
-        snprintf(path, sizeof(path), "%s%s", dirname, fname);
-    } else {
-        snprintf(path, sizeof(path), "%s/%s", dirname, fname);
-    }
-    for (char *p = path; *p; ++p) {
-        if (*p == '\\') *p = '/';
+    char *path = join_path(dirname, fname);
+    if (!path) {
+        context->failed = true;
+        return SDL_ENUM_FAILURE;
     }
 
     SDL_PathInfo info;
-    if (!SDL_GetPathInfo(path, &info)) return SDL_ENUM_CONTINUE;
-
-    if (info.type == SDL_PATHTYPE_DIRECTORY) {
-        if (!file_list_append(context->directories, path)) {
-            return SDL_ENUM_FAILURE;
-        }
+    if (!SDL_GetPathInfo(path, &info)) {
+        free(path);
         return SDL_ENUM_CONTINUE;
     }
-    if (info.type == SDL_PATHTYPE_FILE && is_image_name(fname)) {
-        if (!file_list_append(context->files, path)) return SDL_ENUM_FAILURE;
+
+    bool appended = true;
+    if (info.type == SDL_PATHTYPE_DIRECTORY) {
+        appended = file_list_append(context->directories, path);
+    } else if (info.type == SDL_PATHTYPE_FILE && is_image_name(fname)) {
+        appended = file_list_append(context->files, path);
+    }
+    free(path);
+    if (!appended) {
+        context->failed = true;
+        return SDL_ENUM_FAILURE;
     }
     return SDL_ENUM_CONTINUE;
 }
@@ -258,29 +282,41 @@ static SDL_EnumerationResult SDLCALL collect_tree_callback(void *userdata,
 #define WW_COLLECT_MAX_FILES 20000
 #define WW_COLLECT_MAX_DEPTH 6
 
-static void collect_images_tree(const char *directory, file_list *files,
+static bool collect_images_tree(const char *directory, file_list *files,
                                 int depth)
 {
     if (depth > WW_COLLECT_MAX_DEPTH ||
         files->count >= WW_COLLECT_MAX_FILES) {
-        return;
+        return true;
     }
 
     file_list directories = {0};
-    collect_tree_context context = { files, &directories };
+    collect_tree_context context = { files, &directories, false };
     SDL_EnumerateDirectory(directory, collect_tree_callback, &context);
+    if (context.failed) {
+        file_list_free(&directories);
+        return false;
+    }
 
+    bool success = true;
     for (size_t i = 0;
          i < directories.count && files->count < WW_COLLECT_MAX_FILES; ++i) {
-        collect_images_tree(directories.items[i], files, depth + 1);
+        if (!collect_images_tree(directories.items[i], files, depth + 1)) {
+            success = false;
+            break;
+        }
     }
     file_list_free(&directories);
+    return success;
 }
 
 static bool collect_images_recursive(const char *directory, file_list *list)
 {
     *list = (file_list){0};
-    collect_images_tree(directory, list, 0);
+    if (!collect_images_tree(directory, list, 0)) {
+        file_list_free(list);
+        return false;
+    }
     if (list->count > 1) {
         qsort(list->items, list->count, sizeof(char *), compare_paths);
     }
@@ -356,7 +392,7 @@ bool ww_app_cycle_dicom_window(ww_app_state *state)
     }
 
     int count = state->image->window_count;
-    if (count > 4) count = 4;
+    if (count > WW_MAX_WINDOW_PRESETS) count = WW_MAX_WINDOW_PRESETS;
     int next = state->dicom_window_index + 1;
     if (next < 0 || next >= count) next = 0;
 
@@ -589,10 +625,35 @@ void ww_app_render(ww_app_state *state)
     state->dirty = false;
 }
 
+static const char *skip_dot_prefix(const char *path)
+{
+    while (path[0] == '.' && path[1] == '/') {
+        path += 2;
+        while (*path == '/') ++path;
+    }
+    return path;
+}
+
+static bool paths_equal(const char *left, const char *right)
+{
+    if (!left || !right) return left == right;
+    left = skip_dot_prefix(left);
+    right = skip_dot_prefix(right);
+    while (*left && *right) {
+        unsigned char a = (unsigned char)*left++;
+        unsigned char b = (unsigned char)*right++;
+        if (a == '\\') a = '/';
+        if (b == '\\') b = '/';
+        if (a != b) return false;
+    }
+    return *left == 0 && *right == 0;
+}
+
 static void update_file_index(ww_app_state *state, const char *path)
 {
+    if (!path) return;
     for (size_t i = 0; i < state->file_count; ++i) {
-        if (!strcmp(state->files[i], path)) {
+        if (paths_equal(state->files[i], path)) {
             state->file_index = i;
             return;
         }
@@ -676,13 +737,13 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
         fprintf(stderr, "failed to load annotations for %s: %s\n", path,
                 ww_error_string(annotation_error));
     }
-    if (state->annotations.count > 0 &&
-        ((state->annotations.image_width != 0 &&
-          state->annotations.image_width != image->width) ||
-         (state->annotations.image_height != 0 &&
-          state->annotations.image_height != image->height))) {
+    if ((state->annotations.image_width != 0 &&
+         state->annotations.image_width != image->width) ||
+        (state->annotations.image_height != 0 &&
+         state->annotations.image_height != image->height)) {
+        state->annotations.source_size_mismatch = true;
         fprintf(stderr,
-                "annotation size %ux%u differs from image %ux%u; coordinates used as-is\n",
+                "annotation size %ux%u differs from image %ux%u; coordinates used as-is, saving disabled\n",
                 state->annotations.image_width, state->annotations.image_height,
                 image->width, image->height);
     }
@@ -698,8 +759,6 @@ static bool apply_loaded_image(ww_app_state *state, ww_image *image,
     state->annotations.selected_index = -1;
     state->annotations.edit_mode = false;
     ww_app_rebuild_font(state);
-    state->show_annotations = true;
-    state->show_labels = true;
     state->annotation_dragging = false;
     state->annotation_drag_pushed = false;
 
@@ -1069,6 +1128,10 @@ bool ww_app_record_roi(ww_app_state *state)
         ww_scale_width_to_modality(&state->image->scale, record.window.width);
     record.image_name = duplicate_string(base_name(state->path));
     record.image_path = duplicate_string(state->path);
+    if (state->image->modality_unit[0]) {
+        snprintf(record.modality_unit, sizeof(record.modality_unit), "%s",
+                 state->image->modality_unit);
+    }
 
     if (!record.image_name || !record.image_path) {
         ww_roi_record_release(&record);
@@ -1162,10 +1225,10 @@ bool ww_app_replay_record(ww_app_state *state, size_t index)
     const ww_roi_record *record = &state->records[index];
     if (!record->image_path) return false;
 
-    if (!state->path || strcmp(record->image_path, state->path)) {
+    if (!state->path || !paths_equal(record->image_path, state->path)) {
         bool found = false;
         for (size_t i = 0; i < state->file_count; ++i) {
-            if (!strcmp(state->files[i], record->image_path)) {
+            if (paths_equal(state->files[i], record->image_path)) {
                 found = ww_app_open_path(state, state->files[i], true);
                 break;
             }
@@ -1211,6 +1274,7 @@ bool ww_app_replay_record(ww_app_state *state, size_t index)
     if (state->window_setting.width > maximum) {
         state->window_setting.width = maximum;
     }
+    state->dicom_window_index = -1;
 
     ww_app_rebuild_lut(state);
     state->dirty = true;
@@ -1242,9 +1306,10 @@ const char *ww_app_file_label(const ww_app_state *state, size_t index)
     const char *path = state->files[index];
     if (state->files_recursive && state->directory) {
         size_t length = strlen(state->directory);
-        if (length > 0 && !strncmp(path, state->directory, length)) {
-            const char *rest = path + length;
-            if (*rest == '/') return rest + 1;
+        while (length > 0 && state->directory[length - 1] == '/') --length;
+        if (length > 0 && !strncmp(path, state->directory, length) &&
+            path[length] == '/') {
+            return path + length + 1;
         }
     }
     return base_name(path);
@@ -1429,6 +1494,8 @@ int ww_app_run(const char *path)
     state.renderer = renderer;
     state.running = true;
     state.next_record_id = 1;
+    state.show_annotations = true;
+    state.show_labels = true;
     state.cache = ww_cache_create(4, 512u * 1024u * 1024u);
     if (!state.cache) fprintf(stderr, "image cache unavailable; loading each file\n");
     ww_annotations_init(&state.annotations);

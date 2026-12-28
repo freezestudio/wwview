@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -388,6 +389,131 @@ static void test_unsupported_transfer_syntaxes(void)
     }
 }
 
+static void test_malformed_elements(void)
+{
+    printf("8) malformed element lengths / missing PixelData\n");
+    char path[512];
+    const char *syntax = "1.2.840.10008.1.2";
+
+    /* 末尾出现长度 0 的 US 元素，必须返回 CORRUPT 而不是越界读取。 */
+    FILE *file = begin_dicom("malformed_us.dcm", syntax, path, sizeof(path));
+    if (file) {
+        write_image_attributes(file, 2, 2, 16, 16, 0, "MONOCHROME2");
+        implicit_tag(file, 0x0028, 0x0010, NULL, 0);
+        fclose(file);
+        ww_image *image = NULL;
+        check(ww_image_load(path, &image) == WW_ERR_CORRUPT,
+              "truncated US length rejected");
+        if (image) ww_image_free(image);
+    }
+
+    /* 没有 PixelData 元素。 */
+    file = begin_dicom("missing_pixels.dcm", syntax, path, sizeof(path));
+    if (file) {
+        write_image_attributes(file, 2, 2, 16, 16, 0, "MONOCHROME2");
+        fclose(file);
+        ww_image *image = NULL;
+        check(ww_image_load(path, &image) == WW_ERR_CORRUPT,
+              "missing PixelData rejected");
+        if (image) ww_image_free(image);
+    }
+
+    /* PixelData 声明长度不足。 */
+    file = begin_dicom("short_pixels.dcm", syntax, path, sizeof(path));
+    if (file) {
+        write_image_attributes(file, 2, 2, 16, 16, 0, "MONOCHROME2");
+        const uint8_t short_pixels[2] = { 1, 2 };
+        implicit_tag(file, 0x7FE0, 0x0010, short_pixels, 2);
+        fclose(file);
+        ww_image *image = NULL;
+        check(ww_image_load(path, &image) == WW_ERR_CORRUPT,
+              "declared PixelData length enforced");
+        if (image) ww_image_free(image);
+    }
+
+    /* 超大 DS 指数不得触发整数溢出或产生非有限窗值。 */
+    file = begin_dicom("huge_exponent.dcm", syntax, path, sizeof(path));
+    if (file) {
+        write_image_attributes(file, 2, 2, 16, 16, 0, "MONOCHROME2");
+        implicit_string(file, 0x0028, 0x1050, "1e9999999999");
+        implicit_string(file, 0x0028, 0x1051, "100");
+        const uint16_t raw[4] = { 0, 100, 200, 300 };
+        write_pixels_u16(file, raw, 4);
+        fclose(file);
+        ww_dicom *dicom = NULL;
+        check(ww_dicom_open(path, &dicom) == WW_OK,
+              "huge DS exponent parsed safely");
+        if (dicom) {
+            ww_dicom_meta meta;
+            if (ww_dicom_get_meta(dicom, &meta) == WW_OK) {
+                check(isfinite(meta.window_centers[0]),
+                      "window center stays finite");
+            }
+            ww_dicom_close(dicom);
+        }
+    }
+
+    /* 负数与超大 NumberOfFrames。 */
+    file = begin_dicom("bad_frames.dcm", syntax, path, sizeof(path));
+    if (file) {
+        write_image_attributes(file, 2, 2, 16, 16, 0, "MONOCHROME2");
+        implicit_string(file, 0x0028, 0x0008, "-2");
+        const uint16_t raw[4] = { 0, 1, 2, 3 };
+        write_pixels_u16(file, raw, 4);
+        fclose(file);
+        ww_image *image = NULL;
+        check(ww_image_load(path, &image) == WW_ERR_CORRUPT,
+              "negative NumberOfFrames rejected");
+        if (image) ww_image_free(image);
+    }
+}
+
+static void test_high_bit_normalization(void)
+{
+    printf("9) HighBit normalization\n");
+    char path[512];
+    FILE *file = begin_dicom("highbit.dcm", "1.2.840.10008.1.2", path,
+                             sizeof(path));
+    if (!file) return;
+    implicit_us(file, 0x0028, 0x0002, 1);
+    implicit_us(file, 0x0028, 0x0010, 2);
+    implicit_us(file, 0x0028, 0x0011, 2);
+    implicit_us(file, 0x0028, 0x0100, 16);
+    implicit_us(file, 0x0028, 0x0101, 12);
+    implicit_us(file, 0x0028, 0x0102, 15);
+    implicit_us(file, 0x0028, 0x0103, 0);
+    implicit_string(file, 0x0028, 0x0004, "MONOCHROME2");
+    const uint16_t raw[4] = { 0x1230, 0xF000, 0x0010, 0x7890 };
+    write_pixels_u16(file, raw, 4);
+    fclose(file);
+
+    ww_image *image = NULL;
+    ww_error error = ww_image_load(path, &image);
+    check(error == WW_OK, "load");
+    if (error != WW_OK || !image) return;
+    check(image->pixels[0] == 0x123 && image->pixels[1] == 0xF00 &&
+              image->pixels[2] == 0x001 && image->pixels[3] == 0x789,
+          "bits shifted down from HighBit");
+    ww_image_free(image);
+}
+
+static void test_unsupported_photometric(void)
+{
+    printf("10) unsupported photometric\n");
+    char path[512];
+    FILE *file = begin_dicom("palette.dcm", "1.2.840.10008.1.2", path,
+                             sizeof(path));
+    if (!file) return;
+    write_image_attributes(file, 2, 2, 8, 8, 0, "PALETTE COLOR");
+    const uint16_t raw[4] = { 1, 2, 3, 4 };
+    write_pixels_u16(file, raw, 4);
+    fclose(file);
+    ww_image *image = NULL;
+    check(ww_image_load(path, &image) == WW_ERR_UNSUPPORTED,
+          "palette color rejected");
+    if (image) ww_image_free(image);
+}
+
 int main(void)
 {
     printf("1) uncompressed multi-frame\n");
@@ -400,6 +526,9 @@ int main(void)
     test_padding();
     test_windows_and_voi();
     test_unsupported_transfer_syntaxes();
+    test_malformed_elements();
+    test_high_bit_normalization();
+    test_unsupported_photometric();
 
     printf("\n%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL",
            g_failures);

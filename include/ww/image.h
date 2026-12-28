@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define WW_MAX_WINDOW_PRESETS 16
+
 typedef enum {
     WW_SAMPLE_UINT = 0,
     WW_SAMPLE_INT = 1
@@ -34,10 +36,13 @@ typedef struct {
     bool           owned;
     ww_value_exclusion exclusion;
 
+    char           modality[16]; /* DICOM Modality，如 CT/MR；TIFF 为空 */
+    char           modality_unit[16]; /* 模态单位，如 CT 的 HU */
+
     /* DICOM 文件自带窗值（模态域）与 VOI LUT 函数；TIFF 全为 0。 */
     int            window_count;
-    double         window_centers[4];
-    double         window_widths[4];
+    double         window_centers[WW_MAX_WINDOW_PRESETS];
+    double         window_widths[WW_MAX_WINDOW_PRESETS];
     bool           voi_sigmoid;
 } ww_image;
 

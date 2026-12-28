@@ -465,7 +465,9 @@ void ww_overlay_draw(const ww_app_state *state)
                                         state->window_setting.level);
     double width = ww_scale_width_to_modality(&image->scale,
                                               state->window_setting.width);
-    snprintf(line, sizeof(line), "L %.1f  W %.1f%s", level, width,
+    const char *unit = image->modality_unit[0] ? image->modality_unit : "";
+    snprintf(line, sizeof(line), "L %.1f  W %.1f%s%s%s", level, width,
+             unit[0] ? "  " : "", unit,
              state->interaction.roi_windowed ? "  [ROI]" : "");
     overlay_text_add(&block, state, line);
 

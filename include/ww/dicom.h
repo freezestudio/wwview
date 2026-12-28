@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include <ww/error.h>
+#include <ww/image.h>
 
 typedef struct ww_dicom ww_dicom;
 
@@ -21,8 +22,8 @@ typedef struct {
 
     int      has_window;
     int      window_count;
-    double   window_centers[4];
-    double   window_widths[4];
+    double   window_centers[WW_MAX_WINDOW_PRESETS];
+    double   window_widths[WW_MAX_WINDOW_PRESETS];
     double   window_center;
     double   window_width;
     char     voi_lut_function[16];

@@ -34,6 +34,7 @@ static void shape_free(ww_shape *shape)
 {
     if (!shape) return;
     free(shape->label);
+    free(shape->source_shape_type);
     free(shape->points);
     *shape = (ww_shape){0};
 }
@@ -54,7 +55,14 @@ static bool copy_shape(ww_shape *destination, const ww_shape *source)
 {
     *destination = *source;
     destination->label = duplicate_string(source->label);
-    if (source->label && !destination->label) return false;
+    destination->source_shape_type = duplicate_string(source->source_shape_type);
+    if ((source->label && !destination->label) ||
+        (source->source_shape_type && !destination->source_shape_type)) {
+        free(destination->label);
+        free(destination->source_shape_type);
+        *destination = (ww_shape){0};
+        return false;
+    }
 
     destination->points = NULL;
     if (source->point_count > 0) {
@@ -62,6 +70,7 @@ static bool copy_shape(ww_shape *destination, const ww_shape *source)
             malloc((size_t)source->point_count * 2 * sizeof(double));
         if (!destination->points) {
             free(destination->label);
+            free(destination->source_shape_type);
             *destination = (ww_shape){0};
             return false;
         }
@@ -174,6 +183,7 @@ void ww_annotations_free(ww_annotations *annotations)
     }
     annotations->dirty = false;
     annotations->edit_mode = false;
+    annotations->source_size_mismatch = false;
 }
 
 void ww_annotation_select(ww_annotations *annotations, int32_t index)
@@ -296,6 +306,16 @@ static void shape_bounds(const ww_shape *shape, double *min_x, double *min_y,
 {
     *min_x = *min_y = DBL_MAX;
     *max_x = *max_y = -DBL_MAX;
+    if (shape->type == WW_SHAPE_CIRCLE && shape->point_count >= 2) {
+        double cx = shape->points[0];
+        double cy = shape->points[1];
+        double radius = hypot(shape->points[2] - cx, shape->points[3] - cy);
+        *min_x = cx - radius;
+        *max_x = cx + radius;
+        *min_y = cy - radius;
+        *max_y = cy + radius;
+        return;
+    }
     int32_t count = shape_vertex_count(shape);
     for (int32_t i = 0; i < count; ++i) {
         double x = 0.0;
@@ -531,6 +551,14 @@ void ww_annotation_move_vertex(ww_annotations *annotations, int32_t index,
         } else {
             shape->points[2] = x;
             shape->points[3] = y;
+        }
+        if (shape->points[2] < 0.0) shape->points[2] = 0.0;
+        if (shape->points[3] < 0.0) shape->points[3] = 0.0;
+        if (shape->points[2] > (double)annotations->image_width) {
+            shape->points[2] = (double)annotations->image_width;
+        }
+        if (shape->points[3] > (double)annotations->image_height) {
+            shape->points[3] = (double)annotations->image_height;
         }
     } else if (vertex >= 0 && (uint32_t)vertex < shape->point_count) {
         shape->points[vertex * 2] = x;

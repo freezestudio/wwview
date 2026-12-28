@@ -82,7 +82,7 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu / macOS / Windows 上通过 vcpkg 构
 
 - **无图像启动 + 原生文件/目录浏览 + 拖放打开**，默认浏览 `~/datas`；
 - DICOM Part 10，Implicit/Explicit VR LE/BE，未压缩 8/16 位；
-- **DICOM 文件窗与 VOI**：保留全部多值 WindowCenter/Width，按 `W` 或面板按钮在文件窗间切换；`VOILUTFunction=SIGMOID` 时自动启用 SIGMOID 映射；
+- **DICOM 文件窗与 VOI**：保留多值 WindowCenter/Width（最多 16 组），按 `W` 或面板按钮在文件窗间切换；`VOILUTFunction=SIGMOID` 时自动启用 SIGMOID 映射；
 - TIFF 8/16 位、大小端、条带读取（libtiff 处理压缩/字节序）；
 - 1%–99% 自动窗、6 个预设、存储域/模态值换算；
 - 65536 项 LUT + 屏幕像素 CPU 渲染；

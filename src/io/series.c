@@ -80,7 +80,12 @@ ww_error ww_dicom_load_image(const char *utf8_path, ww_image **out)
     image->monochrome1 = !strcmp(meta.photometric, "MONOCHROME1");
     image->owned = true;
     image->exclusion.enabled = false;
-    image->window_count = meta.window_count > 4 ? 4 : meta.window_count;
+    snprintf(image->modality, sizeof(image->modality), "%s", meta.modality);
+    if (equals_ignore_case(meta.modality, "CT")) {
+        snprintf(image->modality_unit, sizeof(image->modality_unit), "HU");
+    }
+    image->window_count = meta.window_count > WW_MAX_WINDOW_PRESETS
+        ? WW_MAX_WINDOW_PRESETS : meta.window_count;
     for (int i = 0; i < image->window_count; ++i) {
         image->window_centers[i] = meta.window_centers[i];
         image->window_widths[i] = meta.window_widths[i];

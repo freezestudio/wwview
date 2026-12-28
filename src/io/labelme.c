@@ -161,28 +161,33 @@ static bool parse_shape(const cJSON *object, ww_shape *shape, int32_t index)
     if (!shape->label) return false;
 
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(object, "shape_type");
+    if (cJSON_IsString(type)) {
+        shape->source_shape_type = duplicate_string(type->valuestring);
+        if (!shape->source_shape_type) {
+            free(shape->label);
+            *shape = (ww_shape){0};
+            return false;
+        }
+    }
     shape->type = shape_type_from_string(cJSON_IsString(type)
                                              ? type->valuestring
                                              : "polygon");
+    ww_annotations_color_for_label(shape->label, shape->color);
 
     const cJSON *points = cJSON_GetObjectItemCaseSensitive(object, "points");
     if (!cJSON_IsArray(points)) {
-        free(shape->label);
-        shape->label = NULL;
-        return false;
+        /* 保留无法解析的形状，保存时原样写回，避免丢失原始数据。 */
+        return true;
     }
 
     int point_count = cJSON_GetArraySize(points);
-    if (point_count <= 0 || point_count > 100000) {
-        free(shape->label);
-        shape->label = NULL;
-        return false;
-    }
+    if (point_count <= 0 || point_count > 100000) return true;
 
     shape->points = malloc((size_t)point_count * 2 * sizeof(double));
     if (!shape->points) {
         free(shape->label);
-        shape->label = NULL;
+        free(shape->source_shape_type);
+        *shape = (ww_shape){0};
         return false;
     }
 
@@ -193,21 +198,19 @@ static bool parse_shape(const cJSON *object, ww_shape *shape, int32_t index)
         const cJSON *x = cJSON_GetArrayItem(point, 0);
         const cJSON *y = cJSON_GetArrayItem(point, 1);
         if (!cJSON_IsNumber(x) || !cJSON_IsNumber(y)) continue;
+        if (!isfinite(x->valuedouble) || !isfinite(y->valuedouble)) continue;
         shape->points[written * 2] = x->valuedouble;
         shape->points[written * 2 + 1] = y->valuedouble;
         ++written;
     }
 
     if (written == 0) {
-        free(shape->label);
         free(shape->points);
-        shape->label = NULL;
         shape->points = NULL;
-        return false;
+        return true;
     }
 
     shape->point_count = (uint32_t)written;
-    ww_annotations_color_for_label(shape->label, shape->color);
     return true;
 }
 
@@ -258,13 +261,16 @@ ww_error ww_annotations_load(ww_annotations *annotations,
         free(source_path);
         return WW_ERR_OOM;
     }
+    annotations->capacity = count > 0 ? (uint32_t)count : 0;
 
     const cJSON *width = cJSON_GetObjectItemCaseSensitive(root, "imageWidth");
     const cJSON *height = cJSON_GetObjectItemCaseSensitive(root, "imageHeight");
-    if (cJSON_IsNumber(width) && width->valuedouble > 0.0) {
+    if (cJSON_IsNumber(width) && isfinite(width->valuedouble) &&
+        width->valuedouble > 0.0 && width->valuedouble <= 4294967295.0) {
         annotations->image_width = (uint32_t)width->valuedouble;
     }
-    if (cJSON_IsNumber(height) && height->valuedouble > 0.0) {
+    if (cJSON_IsNumber(height) && isfinite(height->valuedouble) &&
+        height->valuedouble > 0.0 && height->valuedouble <= 4294967295.0) {
         annotations->image_height = (uint32_t)height->valuedouble;
     }
 
@@ -287,6 +293,7 @@ ww_error ww_annotations_load(ww_annotations *annotations,
     }
     annotations->selected_index = -1;
     annotations->dirty = false;
+    annotations->source_size_mismatch = false;
     return WW_OK;
 }
 
@@ -311,17 +318,36 @@ static cJSON *shape_object(const ww_shape *shape, cJSON *original)
                              : cJSON_CreateObject();
     if (!object) return NULL;
 
-    cJSON_DeleteItemFromObjectCaseSensitive(object, "label");
-    cJSON_AddStringToObject(object, "label",
-                            shape->label ? shape->label : "");
-    cJSON_DeleteItemFromObjectCaseSensitive(object, "shape_type");
-    cJSON_AddStringToObject(object, "shape_type",
-                            shape_type_to_string(shape->type));
+    const cJSON *original_label = original
+        ? cJSON_GetObjectItemCaseSensitive(original, "label")
+        : NULL;
+    bool label_changed = !original || !cJSON_IsString(original_label) ||
+                         !shape->label ||
+                         strcmp(original_label->valuestring, shape->label) != 0;
+    if (label_changed) {
+        cJSON_DeleteItemFromObjectCaseSensitive(object, "label");
+        cJSON_AddStringToObject(object, "label",
+                                shape->label ? shape->label : "");
+    }
 
-    cJSON *points = points_array(shape);
-    if (points) {
-        cJSON_DeleteItemFromObjectCaseSensitive(object, "points");
-        cJSON_AddItemToObject(object, "points", points);
+    const char *type_name = shape->source_shape_type
+        ? shape->source_shape_type : shape_type_to_string(shape->type);
+    const cJSON *original_type = original
+        ? cJSON_GetObjectItemCaseSensitive(original, "shape_type")
+        : NULL;
+    bool type_changed = !original || !cJSON_IsString(original_type) ||
+                        strcmp(original_type->valuestring, type_name) != 0;
+    if (type_changed) {
+        cJSON_DeleteItemFromObjectCaseSensitive(object, "shape_type");
+        cJSON_AddStringToObject(object, "shape_type", type_name);
+    }
+
+    if (!original || shape->points_modified) {
+        cJSON *points = points_array(shape);
+        if (points) {
+            cJSON_DeleteItemFromObjectCaseSensitive(object, "points");
+            cJSON_AddItemToObject(object, "points", points);
+        }
     }
 
     if (shape->points_modified) {
@@ -333,6 +359,7 @@ static cJSON *shape_object(const ww_shape *shape, cJSON *original)
 ww_error ww_annotations_save(ww_annotations *annotations)
 {
     if (!annotations) return WW_ERR_IO;
+    if (annotations->source_size_mismatch) return WW_ERR_MISMATCH;
 
     char *source_path = annotations->source_path;
     bool owned_source = false;

@@ -33,6 +33,7 @@ typedef struct ww_app_state {
     int               dicom_window_index;
     bool              invert;
     float             ui_scale;
+    float             applied_ui_scale;
 
     uint8_t           lut[65536];
     char             *path;
@@ -58,7 +59,7 @@ typedef struct ww_app_state {
     double            annotation_last_image_x;
     double            annotation_last_image_y;
     bool              label_editing;
-    char              label_edit_buffer[128];
+    char              label_edit_buffer[1024];
 
     SDL_Thread       *load_thread;
     ww_load_task     *load_task;

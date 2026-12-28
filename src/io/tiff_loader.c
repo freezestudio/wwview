@@ -55,6 +55,16 @@ ww_error ww_tiff_load_image(const char *utf8_path, ww_image **out)
         TIFFClose(tiff);
         return WW_ERR_UNSUPPORTED;
     }
+    if (sample_format != SAMPLEFORMAT_UINT &&
+        sample_format != SAMPLEFORMAT_INT) {
+        TIFFClose(tiff);
+        return WW_ERR_UNSUPPORTED;
+    }
+    if (photometric != PHOTOMETRIC_MINISBLACK &&
+        photometric != PHOTOMETRIC_MINISWHITE) {
+        TIFFClose(tiff);
+        return WW_ERR_UNSUPPORTED;
+    }
     if (orientation != ORIENTATION_TOPLEFT ||
         planar_config != PLANARCONFIG_CONTIG) {
         TIFFClose(tiff);
@@ -71,7 +81,17 @@ ww_error ww_tiff_load_image(const char *utf8_path, ww_image **out)
         return WW_ERR_OOM;
     }
 
+    if ((size_t)width > SIZE_MAX / (size_t)height) {
+        free(image);
+        TIFFClose(tiff);
+        return WW_ERR_CORRUPT;
+    }
     size_t pixel_count = (size_t)width * height;
+    if (pixel_count > SIZE_MAX / sizeof(uint16_t)) {
+        free(image);
+        TIFFClose(tiff);
+        return WW_ERR_CORRUPT;
+    }
     image->pixels = malloc(pixel_count * sizeof(uint16_t));
     if (!image->pixels) {
         free(image);

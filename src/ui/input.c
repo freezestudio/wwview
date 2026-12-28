@@ -457,9 +457,15 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
                 const ww_shape *shape =
                     &state->annotations.shapes[
                         state->annotations.selected_index];
+                const char *label = shape->label ? shape->label : "";
+                if (strlen(label) >= sizeof(state->label_edit_buffer)) {
+                    snprintf(state->status, sizeof(state->status),
+                             "Label too long to edit");
+                    state->dirty = true;
+                    break;
+                }
                 snprintf(state->label_edit_buffer,
-                         sizeof(state->label_edit_buffer), "%s",
-                         shape->label ? shape->label : "");
+                         sizeof(state->label_edit_buffer), "%s", label);
                 state->label_editing = true;
                 SDL_StartTextInput(state->window);
                 state->dirty = true;
@@ -516,6 +522,8 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
                  state->annotations.source_path)) {
                 ww_error error = ww_annotations_save(&state->annotations);
                 if (error != WW_OK) {
+                    snprintf(state->status, sizeof(state->status),
+                             "Save failed: %s", ww_error_string(error));
                     fprintf(stderr, "annotation save failed: %s\n",
                             ww_error_string(error));
                 }
@@ -525,6 +533,12 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         case SDLK_D:
             if (control && state->path && state->image) {
                 ww_annotations_load(&state->annotations, state->path);
+                if ((state->annotations.image_width != 0 &&
+                     state->annotations.image_width != state->image->width) ||
+                    (state->annotations.image_height != 0 &&
+                     state->annotations.image_height != state->image->height)) {
+                    state->annotations.source_size_mismatch = true;
+                }
                 state->annotations.image_width = state->image->width;
                 state->annotations.image_height = state->image->height;
                 state->annotations.edit_mode = false;

@@ -106,6 +106,25 @@ int main(void)
           "one valid record loaded");
     ww_roi_records_release(loaded, count);
 
+    printf("4) out-of-range id/frame\n");
+    file = ww_fopen_utf8(path, "wb");
+    if (file) {
+        fputs("{\"version\":1,\"records\":["
+              "{\"id\":1e20,\"frame\":-5,\"image_name\":\"a\","
+              "\"image_path\":\"/a\",\"rect\":{\"x\":1,\"y\":2,\"width\":10,"
+              "\"height\":20},\"window_storage\":{\"level\":5,\"width\":6},"
+              "\"window_modality\":{\"level\":5,\"width\":6}}"
+              "]}", file);
+        fclose(file);
+    }
+    loaded = NULL;
+    count = 0;
+    check(ww_roi_records_load(path, &loaded, &count) == WW_OK && count == 1,
+          "record with out-of-range id/frame still loads");
+    check(loaded && loaded[0].id == 0 && loaded[0].frame == 0,
+          "out-of-range id/frame safely defaulted");
+    ww_roi_records_release(loaded, count);
+
     ww_remove_utf8(path);
     for (size_t i = 0; i < 2; ++i) ww_roi_record_release(&records[i]);
 

@@ -165,9 +165,15 @@ typedef struct {
     size_t    capacity;
 } codepoint_list;
 
+#define WW_UI_FONT_MAX_CODEPOINTS 2048
+
 static bool codepoint_append(codepoint_list *list, uint32_t codepoint)
 {
     if (codepoint < 0x80 || codepoint == 0xFFFD) return true;
+    if (list->count >= WW_UI_FONT_MAX_CODEPOINTS) return true;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (list->items[i] == codepoint) return true;
+    }
     if (list->count == list->capacity) {
         size_t capacity = list->capacity ? list->capacity * 2 : 64;
         uint32_t *items = realloc(list->items, capacity * sizeof(uint32_t));
@@ -253,13 +259,6 @@ static bool rebuild_ui_fonts(const ww_app_state *state, float scale)
 {
     codepoint_list codepoints = {0};
     if (state) {
-        for (size_t i = 0; i < state->file_count; ++i) {
-            if (!collect_text_codepoints(&codepoints,
-                                         ww_app_file_label(state, i))) {
-                free(codepoints.items);
-                return false;
-            }
-        }
         for (uint32_t i = 0; i < state->annotations.count; ++i) {
             if (!collect_text_codepoints(
                     &codepoints, state->annotations.shapes[i].label)) {
@@ -272,6 +271,13 @@ static bool rebuild_ui_fonts(const ww_app_state *state, float scale)
         if (!collect_text_codepoints(&codepoints, display)) {
             free(codepoints.items);
             return false;
+        }
+        for (size_t i = 0; i < state->file_count; ++i) {
+            if (!collect_text_codepoints(&codepoints,
+                                         ww_app_file_label(state, i))) {
+                free(codepoints.items);
+                return false;
+            }
         }
     }
 
@@ -324,7 +330,8 @@ static bool rebuild_ui_fonts(const ww_app_state *state, float scale)
     int height = 0;
     const void *image =
         nk_font_atlas_bake(&next, &width, &height, NK_FONT_ATLAS_RGBA32);
-    if (!image || width <= 0 || height <= 0) {
+    if (!image || width <= 0 || height <= 0 ||
+        width > 4096 || height > 4096) {
         nk_font_atlas_clear(&next);
         free(ranges);
         free(codepoints.items);
@@ -727,21 +734,53 @@ static bool build_control_panel(ww_app_state *state)
     nk_label(&ctx, line, NK_TEXT_LEFT);
 
     const ww_value_scale *scale = &state->image->scale;
-    double minimum = ww_scale_to_modality(scale, state->stats.min_value);
-    double maximum = ww_scale_to_modality(scale, state->stats.max_value);
+    double modality_a = ww_scale_to_modality(scale, state->stats.min_value);
+    double modality_b = ww_scale_to_modality(scale, state->stats.max_value);
+    double minimum = fmin(modality_a, modality_b);
+    double maximum = fmax(modality_a, modality_b);
+    double current_level =
+        ww_scale_to_modality(scale, state->window_setting.level);
+    if (!isfinite(current_level)) current_level = minimum;
+    if (current_level < minimum) minimum = current_level;
+    if (current_level > maximum) maximum = current_level;
+    for (int i = 0;
+         i < state->image->window_count && i < WW_MAX_WINDOW_PRESETS; ++i) {
+        double center = state->image->window_centers[i];
+        if (!isfinite(center)) continue;
+        if (center < minimum) minimum = center;
+        if (center > maximum) maximum = center;
+    }
     if (maximum <= minimum) maximum = minimum + 1.0;
+
     double maximum_width = ww_scale_width_to_modality(
         scale, ww_image_max_value(state->image->bits_stored));
+    double current_width = ww_scale_width_to_modality(
+        scale, state->window_setting.width);
+    if (isfinite(current_width) && current_width > maximum_width) {
+        maximum_width = current_width;
+    }
+    for (int i = 0;
+         i < state->image->window_count && i < WW_MAX_WINDOW_PRESETS; ++i) {
+        double width = state->image->window_widths[i];
+        if (isfinite(width) && width > maximum_width) {
+            maximum_width = width;
+        }
+    }
     if (maximum_width < 1.0) maximum_width = 1.0;
 
     nk_layout_row_begin(&ctx, NK_DYNAMIC, button_row_height(), 2);
     nk_layout_row_push(&ctx, 0.28f);
     nk_label(&ctx, "Level", NK_TEXT_LEFT);
     nk_layout_row_push(&ctx, 0.72f);
-    float level = (float)ww_scale_to_modality(scale,
-                                               state->window_setting.level);
-    if (nk_slider_float(&ctx, (float)minimum, &level, (float)maximum,
-                        (float)((maximum - minimum) / 200.0 + 0.01))) {
+    float level_minimum = (float)minimum;
+    float level_maximum = (float)maximum;
+    float level = (float)current_level;
+    if (!isfinite(level)) level = level_minimum;
+    if (level_minimum > level) level_minimum = level;
+    if (level_maximum < level) level_maximum = level;
+    if (level_maximum <= level_minimum) level_maximum = level_minimum + 1.0f;
+    if (nk_slider_float(&ctx, level_minimum, &level, level_maximum,
+                        (level_maximum - level_minimum) / 200.0f + 0.01f)) {
         state->window_setting.level =
             ww_scale_to_storage(scale, (double)level);
         state->interaction.roi_windowed = false;
@@ -755,10 +794,15 @@ static bool build_control_panel(ww_app_state *state)
     nk_layout_row_push(&ctx, 0.28f);
     nk_label(&ctx, "Width", NK_TEXT_LEFT);
     nk_layout_row_push(&ctx, 0.72f);
-    float window_width = (float)ww_scale_width_to_modality(
-        scale, state->window_setting.width);
-    if (nk_slider_float(&ctx, 1.0f, &window_width, (float)maximum_width,
-                        (float)(maximum_width / 200.0 + 0.01))) {
+    float window_width = (float)current_width;
+    if (!isfinite(window_width) || window_width < 1.0f) {
+        window_width = 1.0f;
+    }
+    float width_maximum = (float)maximum_width;
+    if (width_maximum < window_width) width_maximum = window_width;
+    if (width_maximum <= 1.0f) width_maximum = 2.0f;
+    if (nk_slider_float(&ctx, 1.0f, &window_width, width_maximum,
+                        (width_maximum - 1.0f) / 200.0f + 0.01f)) {
         state->window_setting.width =
             ww_scale_width_to_storage(scale, (double)window_width);
         if (state->window_setting.width < 1.0) {
@@ -942,6 +986,8 @@ static bool build_control_panel(ww_app_state *state)
         if (nk_button_label(&ctx, "Save annotations")) {
             ww_error error = ww_annotations_save(&state->annotations);
             if (error != WW_OK) {
+                snprintf(state->status, sizeof(state->status),
+                         "Save failed: %s", ww_error_string(error));
                 fprintf(stderr, "annotation save failed: %s\n",
                         ww_error_string(error));
             }
