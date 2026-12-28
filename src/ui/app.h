@@ -87,6 +87,7 @@ typedef struct ww_app_state {
     bool              panning;
     float             pan_x;
     float             pan_y;
+    bool              histogram_dragging;
 
     bool              cursor_valid;
     double            cursor_image_x;

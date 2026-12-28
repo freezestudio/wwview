@@ -448,6 +448,25 @@ bool ww_ui_histogram_bounds(SDL_FRect *out)
     return out->w > 0.0f && out->h > 0.0f;
 }
 
+bool ww_ui_histogram_plot_bounds(SDL_FRect *out)
+{
+    if (!initialized || !out) return false;
+    const SDL_FRect *panel = &panels[WW_UI_PANEL_HISTOGRAM].rect;
+    if (panel->w <= 0.0f || panel->h <= 0.0f) return false;
+    float header = ww_ui_histogram_header_height();
+    if (header > panel->h * 0.5f) header = panel->h * 0.5f;
+    float inset = 2.0f * ui_scale;
+    SDL_FRect plot = {
+        panel->x + inset,
+        panel->y + header + inset,
+        panel->w - 2.0f * inset,
+        panel->h - header - 2.0f * inset,
+    };
+    if (plot.w <= 1.0f || plot.h <= 1.0f) return false;
+    *out = plot;
+    return true;
+}
+
 bool ww_ui_contains(float window_x, float window_y)
 {
     if (!initialized) return false;
@@ -460,7 +479,8 @@ bool ww_ui_contains(float window_x, float window_y)
     return false;
 }
 
-/* 返回鼠标所在的“可拖动区域”面板编号；-1 表示没有命中。 */
+/* 返回鼠标所在的“可拖动区域”面板编号；-1 表示没有命中。
+ * 三个面板都只允许通过标题栏拖动，直方图主体留作调窗交互。 */
 static int panel_drag_target(float x, float y)
 {
     float header = window_header_height();
@@ -470,7 +490,9 @@ static int panel_drag_target(float x, float y)
             return i;
         }
     }
-    if (point_in_rect(&panels[WW_UI_PANEL_HISTOGRAM].rect, x, y)) {
+    if (point_in_rect(&panels[WW_UI_PANEL_HISTOGRAM].rect, x, y) &&
+        y <= panels[WW_UI_PANEL_HISTOGRAM].rect.y +
+                 ww_ui_histogram_header_height()) {
         return WW_UI_PANEL_HISTOGRAM;
     }
     return -1;

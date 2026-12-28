@@ -20,6 +20,7 @@ bool ww_ui_build(ww_app_state *state);
 void ww_ui_render(SDL_Renderer *renderer);
 bool ww_ui_contains(float window_x, float window_y);
 bool ww_ui_histogram_bounds(SDL_FRect *out);
+bool ww_ui_histogram_plot_bounds(SDL_FRect *out);
 float ww_ui_histogram_header_height(void);
 
 #endif

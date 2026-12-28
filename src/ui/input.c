@@ -74,6 +74,48 @@ static bool screen_to_image_point(const ww_app_state *state, double screen_x,
     return true;
 }
 
+static bool histogram_body_hit(const ww_app_state *state, float window_x,
+                               float window_y, float *render_x,
+                               float *render_y)
+{
+    if (!state || !state->image || state->histogram_view.peak == 0) {
+        return false;
+    }
+    SDL_FRect panel;
+    if (!ww_ui_histogram_bounds(&panel)) return false;
+    float x = 0.0f;
+    float y = 0.0f;
+    window_to_render(state, window_x, window_y, &x, &y);
+    float header = ww_ui_histogram_header_height();
+    if (x < panel.x || x > panel.x + panel.w ||
+        y < panel.y + header || y > panel.y + panel.h) {
+        return false;
+    }
+    *render_x = x;
+    *render_y = y;
+    return true;
+}
+
+static void update_histogram_drag(ww_app_state *state, double screen_x,
+                                  double screen_y)
+{
+    (void)screen_y;
+    if (!state || !state->image) return;
+    SDL_FRect plot;
+    if (!ww_ui_histogram_plot_bounds(&plot)) return;
+    double low = state->histogram_view.low;
+    double high = state->histogram_view.high;
+    if (!(high > low)) return;
+    double ratio = (screen_x - (double)plot.x) / (double)plot.w;
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    state->window_setting.level = low + ratio * (high - low);
+    state->interaction.roi_windowed = false;
+    state->dicom_window_index = -1;
+    ww_app_rebuild_lut(state);
+    state->dirty = true;
+}
+
 static void begin_roi_drag(ww_app_state *state, double screen_x,
                            double screen_y)
 {
@@ -248,6 +290,7 @@ static void cancel_interaction(ww_app_state *state)
         ww_app_clear_roi(state);
     }
     state->panning = false;
+    state->histogram_dragging = false;
     state->dirty = true;
 }
 
@@ -601,7 +644,16 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             state->label_editing = false;
             SDL_StopTextInput(state->window);
         }
+        float histogram_x = 0.0f;
+        float histogram_y = 0.0f;
+        bool histogram_hit = event->button.button == SDL_BUTTON_LEFT &&
+            histogram_body_hit(state, event->button.x, event->button.y,
+                               &histogram_x, &histogram_y);
         if (ww_ui_contains(event->button.x, event->button.y)) {
+            if (histogram_hit) {
+                state->histogram_dragging = true;
+                update_histogram_drag(state, histogram_x, histogram_y);
+            }
             state->dirty = true;
             return true;
         }
@@ -633,7 +685,10 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         if (event->button.button == SDL_BUTTON_RIGHT) {
             state->panning = false;
         } else if (event->button.button == SDL_BUTTON_LEFT) {
-            if (state->annotation_dragging) {
+            if (state->histogram_dragging) {
+                state->histogram_dragging = false;
+                state->dirty = true;
+            } else if (state->annotation_dragging) {
                 state->annotation_dragging = false;
                 state->annotation_drag_pushed = false;
             } else if (state->interaction.window_dragging) {
@@ -646,7 +701,7 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
 
     case SDL_EVENT_MOUSE_MOTION: {
         if (!state->panning && !state->interaction.roi_active &&
-            !state->annotation_dragging &&
+            !state->annotation_dragging && !state->histogram_dragging &&
             ww_ui_contains(event->motion.x, event->motion.y)) {
             state->dirty = true;
             return true;
@@ -656,7 +711,9 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
         window_to_render(state, event->motion.x, event->motion.y, &render_x,
                          &render_y);
 
-        if (state->annotation_dragging) {
+        if (state->histogram_dragging) {
+            update_histogram_drag(state, render_x, render_y);
+        } else if (state->annotation_dragging) {
             update_annotation_drag(state, render_x, render_y);
         } else if (state->interaction.window_dragging) {
             update_window_drag(state, render_x, render_y);
@@ -670,7 +727,9 @@ bool ww_input_handle_event(ww_app_state *state, const SDL_Event *event)
             state->fit_to_window = false;
             state->dirty = true;
         }
-        ww_app_update_cursor(state, render_x, render_y);
+        if (!state->histogram_dragging) {
+            ww_app_update_cursor(state, render_x, render_y);
+        }
         return true;
     }
 
